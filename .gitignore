@@ -1,0 +1,10 @@
+node_modules/
+coverage/
+*.log
+.env*
+# Never commit WhatsApp sessions or runtime data
+auth/
+sessions/
+storage/
+*.ndjson
+creds.json*

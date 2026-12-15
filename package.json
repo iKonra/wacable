@@ -1,0 +1,30 @@
+{
+  "name": "wacable",
+  "version": "0.1.0",
+  "description": "Production layer for unofficial WhatsApp Web clients: crash-safe sessions, smart reconnects, multi-line management, inbound journal and human-paced sending. Transport-agnostic, ships with a Baileys adapter.",
+  "license": "MIT",
+  "author": "conrado denapoli",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./baileys": "./src/transport/baileys.js",
+    "./package.json": "./package.json"
+  },
+  "files": ["src", "README.md", "LICENSE", "CHANGELOG.md"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "test:baileys": "node --test test/integration/baileys.smoke.js"
+  },
+  "keywords": ["whatsapp", "baileys", "whatsapp-web", "multi-device", "reconnect", "session", "bot"],
+  "peerDependencies": {
+    "@whiskeysockets/baileys": "7.0.1",
+    "https-proxy-agent": ">=7",
+    "socks": ">=2.8"
+  },
+  "peerDependenciesMeta": {
+    "@whiskeysockets/baileys": { "optional": true },
+    "https-proxy-agent": { "optional": true },
+    "socks": { "optional": true }
+  }
+}

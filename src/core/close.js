@@ -1,0 +1,145 @@
+'use strict';
+/**
+ * Close-reason handling.
+ *
+ * Baileys flattens very different server answers into one `statusCode`
+ * (401 above all). This module reads everything WhatsApp actually said and
+ * decides what a close means. It is pure logic: no socket, no timers.
+ */
+
+/** @enum {string} */
+const CloseReason = Object.freeze({
+  BANNED: 'banned',                       // 403: account banned. A close WITHOUT a status code is NOT a ban.
+  TEMP_BANNED: 'temp_banned',             // 402: temporary ban with an expiry
+  LOGGED_OUT: 'logged_out',               // 401 / 406 / device_removed
+  MULTIDEVICE_MISMATCH: 'multidevice_mismatch', // 411: session invalid, must re-link
+  REPLACED: 'replaced',                   // 440 / conflict replaced: another process opened the same session
+  RESTART_REQUIRED: 'restart_required',   // 515: normal restart right after pairing
+  BAD_VERSION: 'bad_version',             // 405: handshake rejected, WA Web version too old
+  TRANSIENT: 'transient'                  // network or anything else: retry with backoff
+});
+
+/**
+ * @param {{statusCode?: number, conflictType?: string|null}} info
+ * @returns {string} one of CloseReason
+ */
+function classifyClose({ statusCode, conflictType } = {}) {
+  if (statusCode === 403) return CloseReason.BANNED;
+  if (conflictType === 'replaced' || statusCode === 440) return CloseReason.REPLACED;
+  if (statusCode === 401 || conflictType === 'device_removed') return CloseReason.LOGGED_OUT;
+  if (statusCode === 406) return CloseReason.LOGGED_OUT; // "unknown logout"
+  if (statusCode === 402) return CloseReason.TEMP_BANNED;
+  if (statusCode === 411) return CloseReason.MULTIDEVICE_MISMATCH;
+  if (statusCode === 515) return CloseReason.RESTART_REQUIRED;
+  if (statusCode === 405) return CloseReason.BAD_VERSION;
+  return CloseReason.TRANSIENT;
+}
+
+/**
+ * Extracts everything the server said from a close error (Boom-shaped, as
+ * Baileys produces it). Distinguishes:
+ *  - `stream`: <stream:error> on an open connection (e.g. device_removed)
+ *  - `failure`: <failure> during login (credentials rejected, bans)
+ *  - `local`: anything we caused ourselves or a plain network error
+ */
+function describeClose(error) {
+  const out = {
+    statusCode: error && error.output ? error.output.statusCode : undefined,
+    message: String((error && error.message) || ''),
+    source: 'local',
+    conflictType: null,
+    streamTag: null,
+    failureReason: null,
+    logoutHeader: null,
+    logoutSubtext: null,
+    expireSec: null,
+    location: null
+  };
+  const data = error && error.data;
+  if (/^Stream Errored/.test(out.message)) {
+    out.source = 'stream';
+    if (data && typeof data === 'object') {
+      out.streamTag = data.tag || null;
+      out.conflictType = (data.attrs && data.attrs.type) || null;
+    }
+  } else if (out.message === 'Connection Failure') {
+    out.source = 'failure';
+    if (data && typeof data === 'object') {
+      out.failureReason = data.reason != null ? String(data.reason) : null;
+      out.logoutHeader = data.logout_message_header || null;
+      out.logoutSubtext = data.logout_message_subtext || null;
+      out.expireSec = data.expire != null && Number.isFinite(+data.expire) ? +data.expire : null;
+      out.location = data.location || null;
+    }
+  }
+  return out;
+}
+
+/** Short, human-readable cause of a logout, for logs and alerts. */
+function logoutCause(info = {}) {
+  if (/Intentional Logout/i.test(info.message || '')) return 'own_logout';
+  if (info.source === 'stream' && info.conflictType === 'device_removed') return 'device_removed';
+  if (info.source === 'failure') return 'login_rejected';
+  if (info.statusCode === 406) return 'unknown_logout';
+  return 'logout_without_detail';
+}
+
+/**
+ * A 401 is VERIFIED before the session is wiped: reconnect once with the same
+ * credentials. If the device really was removed, the login fails again
+ * immediately (free). If it opens, it was a false logout (they happen: 401
+ * right after a 515 when pairing, cuts in the middle of the handshake).
+ */
+const LOGOUT_VERIFY_DELAY_MS = 15 * 1000;
+const LOGOUT_VERIFY_WINDOW_MS = 10 * 60 * 1000;
+
+/**
+ * @param {object} state per-line mutable object (uses `_logoutSuspectAt`)
+ * @returns {{action: 'confirm', verified: boolean} | {action: 'verify', delayMs: number}}
+ */
+function logoutVerdict(state, { manual = false, now = Date.now() } = {}) {
+  if (manual) {
+    state._logoutSuspectAt = 0;
+    return { action: 'confirm', verified: false };
+  }
+  const prev = state._logoutSuspectAt || 0;
+  if (prev && now - prev < LOGOUT_VERIFY_WINDOW_MS) {
+    state._logoutSuspectAt = 0;
+    return { action: 'confirm', verified: true };
+  }
+  state._logoutSuspectAt = now;
+  return { action: 'verify', delayMs: LOGOUT_VERIFY_DELAY_MS };
+}
+
+/** How long to back off on a temporary ban (402). Default 1 h, clamped to 5 min..24 h. */
+function tempBanHoldMs(expireSec) {
+  const ms = Number.isFinite(expireSec) && expireSec > 0 ? expireSec * 1000 : 60 * 60 * 1000;
+  return Math.min(Math.max(ms, 5 * 60 * 1000), 24 * 60 * 60 * 1000);
+}
+
+const PROXY_NET_ERROR_RE = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|socks|proxy/i;
+
+/**
+ * Is this close the proxy's fault? Only counts what leaves no doubt: we could
+ * not reach WhatsApp through it. A drop of an already established connection
+ * never counts (that happens for normal WhatsApp reasons too), and a 515 right
+ * after pairing is part of linking.
+ */
+function isProxyFailure({ reason, statusCode, pairing, hasProxy, established } = {}) {
+  if (!hasProxy) return false;
+  if (statusCode === 515) return !pairing;
+  if (established) return false;
+  return PROXY_NET_ERROR_RE.test(String(reason || ''));
+}
+
+module.exports = {
+  CloseReason,
+  classifyClose,
+  describeClose,
+  logoutCause,
+  logoutVerdict,
+  tempBanHoldMs,
+  isProxyFailure,
+  LOGOUT_VERIFY_DELAY_MS,
+  LOGOUT_VERIFY_WINDOW_MS
+};
