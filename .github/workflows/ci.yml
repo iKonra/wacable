@@ -1,7 +1,7 @@
 name: CI
 on: [push, pull_request]
 jobs:
-  test:
+  check:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -11,6 +11,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: npm test
-      - run: npm install --no-save @whiskeysockets/baileys@7.0.1
-      - run: npm run test:baileys
+          cache: npm
+      - run: npm ci
+      - run: npm run check

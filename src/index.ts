@@ -1,0 +1,36 @@
+import * as close from './core/close';
+import * as backoff from './core/backoff';
+import * as keepalive from './core/keepalive';
+import * as ackWatch from './core/ack-watch';
+import * as offlineDrain from './core/offline-drain';
+import * as version from './core/version';
+import * as fingerprint from './identity/fingerprint';
+
+// lines
+export * from './line/line';
+export * from './line/line-manager';
+
+// building blocks
+export * from './auth/file-auth-state';
+export { BufferJSON } from './auth/buffer-json';
+export * from './core/ttl-cache';
+export * from './store/message-store';
+export * from './journal/inbound-journal';
+export * from './telemetry/conn-log';
+export * from './send/send-guard';
+export * from './send/naturalness';
+export * from './net/proxy-agent';
+export * from './util/quiet-libsignal';
+export * from './transport/transport';
+export { createNativeTransport, type NativeTransportOptions } from './transport/native';
+export * from './trace/bus';
+export { WacableError, type WacableErrorOptions } from './util/errors';
+export { createLogger, type LogLevel } from './util/logger';
+export type { Logger, LogFn } from './util/logger';
+
+export { VersionStore, fetchWaWebVersion } from './core/version';
+export { CloseReason } from './core/close';
+export { identityForPhone } from './identity/fingerprint';
+
+/** Lower-level modules, for custom pipelines. */
+export const core = { close, backoff, keepalive, ackWatch, offlineDrain, version, fingerprint };

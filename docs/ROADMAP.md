@@ -1,49 +1,79 @@
-# Roadmap: moving off Baileys
+# Roadmap
 
-wacable already isolates Baileys behind one adapter. Getting rid of it
-completely means writing a native transport. This is the plan, in the order
-that delivers value earliest and keeps every step shippable.
+wacable is its own WhatsApp Web client: the protocol engine ships inside the
+package, and every phase below replaces another piece with code we own,
+measure and test.
 
-## Done (0.1)
+## Done
 
-- Line lifecycle, reconnect policy and health checks independent of Baileys.
-- Own replacements for the Baileys helpers that are deprecated, removed or
-  not production-grade: auth state, BufferJSON, in-memory store, version
-  fetch, retry cache, keepalive, offline batches, ack tracking, proxy agents.
-- Baileys only used for: Noise handshake, binary node codec, Signal
-  encryption, message building and app-state sync.
+**F0 — TypeScript base (0.2.0)**
+Strict TypeScript everywhere, ESM + CommonJS builds with declarations
+(`tsup`), tests on `vitest`, CI on Node 20 / 22 / 24.
 
-## Next
+**F1 — Own engine (0.2.0)**
+- The protocol engine lives in `src/engine` (started from Baileys 7.0.1, MIT;
+  see `NOTICE`).
+- Its helper dependencies are gone, replaced by wacable modules:
+  `WacableError` (errors), `Cache` (TTL/LRU caches), `Mutex` / `TaskQueue`,
+  `createLogger`, and `crypto/primitives` (HKDF, MD5, app-state keys,
+  LT-hash), each cross-checked byte for byte against the previous
+  implementation (`test/crypto-primitives.test.ts`).
+- `createNativeTransport()` is the default transport.
+- `TraceBus`: zero-cost hook in the engine socket; spans for queries and for
+  the message lifecycle; latency percentiles.
+- Live smoke test (`npm run test:live`): a throwaway identity reaches the real
+  servers and receives a QR.
 
-1. **Typed public API** — `index.d.ts` (or migrate `src/` to TypeScript),
-   published types for events.
-2. **Pluggable storage** — `AuthStore` interface with file (current), SQLite
-   and Redis implementations; same for journal and send-guard snapshots.
-3. **Outbound queue** — persistent queue that honours `retryInMs` from
-   `SendGuard` automatically.
-4. **Metrics** — Prometheus-style counters from `ConnectionLog` and `SendGuard`.
+Runtime dependencies left: `ws`, `protobufjs`, and `libsignal` (temporary).
 
-## Native transport (no Baileys)
+## F2 — Own Signal implementation (MIT)
 
-Each item can be developed and tested against the Baileys adapter as a
-reference implementation:
+Replace `libsignal` (GPL-3.0). Blocks the first npm release.
 
-1. **Binary node codec** — WhatsApp's XMPP-like binary format (tokens,
-   JID encoding, packed nibbles/hex). Pure functions; fixture-tested against
-   Baileys' encoder.
-2. **Noise handshake** — `Noise_XX_25519_AESGCM_SHA256` over WebSocket with
-   the client payload (protobuf). Requires only Node's `crypto` (X25519,
-   AES-GCM, HKDF, SHA-256).
-3. **Protobuf schema** — generate a minimal, tree-shaken subset of
-   `WAProto` instead of shipping the full 10+ MB definition.
-4. **Signal protocol** — the biggest piece. Options:
-   (a) keep `libsignal` (GPL-3.0) as an optional peer;
-   (b) use an MIT/Apache implementation (e.g. a WASM build of
-   `libsignal-protocol`), keeping wacable fully MIT.
-5. **Messaging** — send/receive text and media, receipts, retries,
-   `getMessage` integration, LID/PN addressing.
-6. **App-state sync** — contacts, chat archive/mute, LT hash verification.
+- X3DH, Double Ratchet, `PreKeyWhisperMessage` / `WhisperMessage`, sender keys
+  for groups, on `node:crypto` + `@noble/curves` (X25519, XEdDSA).
+- **Data compatibility**: same `SessionRecord` JSON and key format, so
+  existing sessions keep working without re-pairing.
+- Cross-tests against `libsignal` as a dev-only dependency.
+- Wire into `src/engine/Signal/libsignal.js` and `src/engine/Utils/crypto.js`;
+  delete `installQuietLibsignal`.
 
-The transport interface in `src/transport/transport.js` is the contract. A
-native transport passes when the line tests and the Baileys smoke test pass
-against it unchanged.
+## F3 — Core rewrite, measured
+
+Each module is rewritten in TypeScript with a benchmark against the absorbed
+version in `bench/`; it lands only if it is equal or faster.
+
+1. Binary node codec (`WABinary`).
+2. Noise handshake and frame layer.
+3. Socket / query layer, with the trace hook native.
+4. Protobuf: generate a minimal `WAProto` subset at build time instead of
+   shipping the full 4 MB schema.
+5. Media helpers (`sharp`, `music-metadata`, …) stay optional peers.
+
+Rust → WASM is an option only for hot paths a benchmark proves worth it.
+
+## F4 — Why you would pick wacable
+
+1. **`wacable/trace`** (started in F1): exporters for NDJSON, OpenTelemetry
+   and Prometheus; per-line dashboards.
+2. **`wacable/sim` — WhatsApp simulator**: a local server speaking the same
+   protocol, so bots are tested in CI without a phone:
+   ```js
+   const wa = await sim.start();
+   const bot = await wa.line('5491100000000');
+   await wa.user('5491100000001').send('hola');
+   await expect(bot).toReply(/menú/);
+   ```
+3. **Record and replay**: record a real session from the trace and replay it
+   in the simulator as a regression test.
+4. **Playwright-style automation**: `line.chat(n).send()`,
+   `chat.waitForMessage(pred, { timeout })`, `msg.waitForAck('read')`,
+   locators over messages and groups.
+5. **Inspector**: a local web UI on top of the trace bus (lines, queues,
+   nodes, Signal session state).
+
+## F5 — Release
+
+- Version `0.2.0` on npm once F2 lands.
+- Pluggable storage (`AuthStore` for file / SQLite / Redis), a persistent
+  outbound queue honouring `retryInMs`.

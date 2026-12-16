@@ -1,0 +1,29 @@
+wacable
+Copyright (c) 2026 conrado denapoli
+Licensed under the MIT License (see LICENSE).
+
+-------------------------------------------------------------------------------
+Third-party code included in this distribution
+-------------------------------------------------------------------------------
+
+src/engine/
+  Derived from Baileys 7.0.1 (https://github.com/WhiskeySockets/Baileys),
+  Copyright (c) 2025-2026 Rajeh Taher/WhiskeySockets, MIT License.
+  The code has been modified: its third-party dependencies were replaced by
+  wacable's own modules (errors, caches, mutexes, logging, crypto primitives),
+  protocol tracing hooks were added, and it is being rewritten module by module
+  (see docs/ROADMAP.md).
+
+src/engine/WAProto/
+  Protocol buffer definitions for WhatsApp Web, distributed with Baileys under
+  the MIT License.
+
+-------------------------------------------------------------------------------
+Runtime dependencies (installed by npm, not included in this distribution)
+-------------------------------------------------------------------------------
+
+ws, protobufjs: MIT / BSD-3-Clause.
+
+libsignal (GPL-3.0): TEMPORARY. Used for the 1:1 Signal sessions until
+wacable's own MIT implementation lands (docs/ROADMAP.md, phase F2). No wacable
+release is published to npm while this dependency remains.

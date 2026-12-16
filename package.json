@@ -1,30 +1,100 @@
 {
   "name": "wacable",
-  "version": "0.1.0",
-  "description": "Production layer for unofficial WhatsApp Web clients: crash-safe sessions, smart reconnects, multi-line management, inbound journal and human-paced sending. Transport-agnostic, ships with a Baileys adapter.",
+  "version": "0.2.0-dev",
+  "description": "WhatsApp Web client built for production: crash-safe sessions, smart reconnects, multi-line management, inbound journal, human-paced sending and first-class observability.",
   "license": "MIT",
   "author": "conrado denapoli",
-  "main": "src/index.js",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.js",
-    "./baileys": "./src/transport/baileys.js",
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
-  "files": ["src", "README.md", "LICENSE", "CHANGELOG.md"],
-  "engines": { "node": ">=20" },
-  "scripts": {
-    "test": "node --test \"test/*.test.js\"",
-    "test:baileys": "node --test test/integration/baileys.smoke.js"
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
   },
-  "keywords": ["whatsapp", "baileys", "whatsapp-web", "multi-device", "reconnect", "session", "bot"],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc -p . && tsc -p tsconfig.test.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm test && npm run build",
+    "prepublishOnly": "npm run check",
+    "test:live": "vitest run --config vitest.live.config.ts"
+  },
+  "keywords": [
+    "whatsapp",
+    "whatsapp-web",
+    "multi-device",
+    "bot",
+    "automation",
+    "reconnect",
+    "session",
+    "observability",
+    "testing"
+  ],
   "peerDependencies": {
-    "@whiskeysockets/baileys": "7.0.1",
     "https-proxy-agent": ">=7",
-    "socks": ">=2.8"
+    "socks": ">=2.8",
+    "sharp": "*",
+    "jimp": "*",
+    "music-metadata": "*",
+    "link-preview-js": "*",
+    "audio-decode": "*"
   },
   "peerDependenciesMeta": {
-    "@whiskeysockets/baileys": { "optional": true },
-    "https-proxy-agent": { "optional": true },
-    "socks": { "optional": true }
+    "https-proxy-agent": {
+      "optional": true
+    },
+    "socks": {
+      "optional": true
+    },
+    "sharp": {
+      "optional": true
+    },
+    "jimp": {
+      "optional": true
+    },
+    "music-metadata": {
+      "optional": true
+    },
+    "link-preview-js": {
+      "optional": true
+    },
+    "audio-decode": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
+    "tsup": "^8.5.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "whatsapp-rust-bridge": "^0.5.4"
+  },
+  "dependencies": {
+    "libsignal": "^6.0.1",
+    "protobufjs": "^7.6.6",
+    "ws": "^8.23.2"
   }
 }

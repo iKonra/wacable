@@ -2,7 +2,7 @@
 
 ```
                 ┌─────────────────────────── your app ───────────────────────────┐
-                │  manager.on('message') · line.send() · dashboards · webhooks    │
+                │  manager.on('message') · line.send() · trace.snapshot()          │
                 └───────────────────────────────┬────────────────────────────────┘
                                                 │
 ┌──────────────────────────────── wacable ──────▼────────────────────────────────┐
@@ -14,12 +14,13 @@
 │                 ├─ InboundJournal     SendGuard      NaturalnessChecker         │
 │                 └─ MessageStore       TtlCache       ConnectionLog   proxy      │
 │                                                                                 │
-│ ───────────────────────── Transport interface ───────────────────────────────── │
-└───────────────────────────────────────┬────────────────────────────────────────┘
-                                        │
-             ┌──────────────────────────┴──────────────────────────┐
-             │ wacable/baileys (adapter)     future: native transport │
-             └─────────────────────────────────────────────────────┘
+│ ───────────────────────── Transport interface ─────────────────── TraceBus ──── │
+│                                                                      ▲          │
+│ createNativeTransport ──► src/engine (own protocol engine) ── trace ─┘          │
+│                             Socket · Noise · WABinary · Signal · App state      │
+│                             uses: util/errors · util/cache · util/mutex ·       │
+│                                   util/logger · crypto/primitives               │
+└─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Principles
@@ -27,14 +28,37 @@
 1. **Pure logic first.** Close classification, backoff, version choice, send
    rules and naturalness checks are plain functions/classes with injectable
    clocks and timers, tested without sockets.
-2. **One boundary.** Only `src/transport/baileys.js` imports Baileys. Line logic
-   talks to the `Connection` interface.
-3. **Instances, not singletons.** Journal, send guard, logs and stores are
-   classes you configure and pass in; nothing writes to disk until you start it.
-4. **Never lose a session silently.** Atomic writes, backups, explicit
+2. **One boundary.** Line logic talks to the `Transport` interface
+   (`src/transport/transport.ts`), never to the engine directly. Tests drive
+   it with an in-memory transport.
+3. **Own everything we ship.** The engine depends only on wacable modules,
+   `ws` and `protobufjs`. Every replaced piece is cross-tested against what it
+   replaced.
+4. **Measure, then optimise.** The trace hook sees every node; rewrites land
+   with benchmarks.
+5. **Instances, not singletons.** Journal, send guard, logs, stores and trace
+   buses are classes you configure and pass in; nothing writes to disk until
+   you start it.
+6. **Never lose a session silently.** Atomic writes, backups, explicit
    `credsSource`, verified logouts.
-5. **Look like a person.** Stable identity, staggered boots, backoff with
+7. **Look like a person.** Stable identity, staggered boots, backoff with
    jitter, human-paced sending.
+
+## Source layout
+
+| Path | Contents |
+|---|---|
+| `src/line` | `Line`, `LineManager` |
+| `src/core` | close classification, backoff, keepalive, ack watch, offline drain, version, TTL cache |
+| `src/auth` | crash-safe file auth state, `BufferJSON` |
+| `src/send` | `SendGuard`, `NaturalnessChecker` |
+| `src/journal` | `InboundJournal` |
+| `src/telemetry` | `ConnectionLog` |
+| `src/trace` | `TraceBus` |
+| `src/transport` | the `Transport` contract and the native transport |
+| `src/engine` | the protocol engine (JavaScript + declarations, being rewritten in TypeScript) |
+| `src/crypto` | protocol crypto primitives |
+| `src/util` | errors, cache, mutex/queue, logger |
 
 ## Data on disk
 

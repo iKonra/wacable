@@ -4,7 +4,9 @@ coverage/
 .env*
 # Never commit WhatsApp sessions or runtime data
 auth/
+!/src/auth/
 sessions/
 storage/
 *.ndjson
 creds.json*
+dist/

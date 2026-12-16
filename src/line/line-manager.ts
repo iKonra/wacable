@@ -1,0 +1,155 @@
+/**
+ * Many lines in one process.
+ *
+ * - One session folder per line under `authRoot`.
+ * - Shared services (version store, connection log, journal, send guard).
+ * - Staggered boot: lines reconnect one by one with a random gap instead of
+ *   all at once (dozens of simultaneous handshakes from one IP look like a bot
+ *   farm and overload the proxy).
+ * - Orderly shutdown.
+ *
+ * Every line event is re-emitted on the manager with the line first:
+ *   manager.on('message', (line, msg, ctx) => …)
+ */
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Line, defaultTransport, type LineEvents, type LineInfo, type LineOptions } from './line';
+import { hasSession } from '../auth/file-auth-state';
+import { VersionStore } from '../core/version';
+import type { ConnectionLog } from '../telemetry/conn-log';
+import type { InboundJournal } from '../journal/inbound-journal';
+import type { SendGuard } from '../send/send-guard';
+import type { NaturalnessChecker } from '../send/naturalness';
+import type { Transport } from '../transport/transport';
+import { errorMessage, type Logger } from '../util/logger';
+import type { TraceBus } from '../trace/bus';
+
+const FORWARDED = ['state', 'qr', 'open', 'close', 'message', 'messages', 'rejected', 'held', 'logged_out', 'banned', 'warn'] as const;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Line events, with the line prepended. */
+export type LineManagerEvents = { [K in keyof LineEvents]: [line: Line, ...args: LineEvents[K]] };
+
+export type LineOverrides = Partial<Omit<LineOptions, 'id' | 'transport' | 'authDir'>>;
+
+export interface LineManagerOptions {
+  /** defaults to wacable's own engine */
+  transport?: Transport;
+  /** folder holding one session folder per line */
+  authRoot: string;
+  /** defaults to a VersionStore persisted in authRoot */
+  versionStore?: VersionStore | null;
+  connLog?: ConnectionLog | null;
+  journal?: InboundJournal | null;
+  sendGuard?: SendGuard | null;
+  naturalness?: NaturalnessChecker | null;
+  /** shared trace bus: every line's protocol traffic on one timeline */
+  trace?: TraceBus | null;
+  logger?: Logger;
+  /** extra options for every Line */
+  lineDefaults?: LineOverrides;
+}
+
+export class LineManager extends EventEmitter<LineManagerEvents> {
+  transport: Transport;
+  authRoot: string;
+  versionStore: VersionStore | null;
+  connLog: ConnectionLog | null;
+  journal: InboundJournal | null;
+  sendGuard: SendGuard | null;
+  naturalness: NaturalnessChecker | null;
+  trace: TraceBus | null;
+  logger: Logger | undefined;
+  lineDefaults: LineOverrides;
+  lines = new Map<string, Line>();
+
+  constructor({ transport, authRoot, versionStore, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null, logger, lineDefaults = {} }: LineManagerOptions) {
+    super();
+    if (!authRoot) throw new TypeError('LineManager: authRoot is required');
+    this.transport = transport ?? defaultTransport();
+    this.authRoot = authRoot;
+    this.versionStore = versionStore !== undefined ? versionStore
+      : new VersionStore({ file: path.join(authRoot, '.wa-version.json'), bundled: this.transport.bundledVersion });
+    this.connLog = connLog;
+    this.journal = journal;
+    this.sendGuard = sendGuard;
+    this.naturalness = naturalness;
+    this.trace = trace;
+    this.logger = logger;
+    this.lineDefaults = lineDefaults;
+  }
+
+  /** Line ids with a saved session in authRoot. */
+  savedSessions(): string[] {
+    try {
+      return fs.readdirSync(this.authRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && hasSession(path.join(this.authRoot, d.name)))
+        .map((d) => d.name);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Creates (or returns) a line. Does not connect it. */
+  add(id: string, opts: LineOverrides = {}): Line {
+    const existing = this.lines.get(id);
+    if (existing) return existing;
+    const line = new Line({
+      transport: this.transport,
+      authDir: path.join(this.authRoot, String(id)),
+      versionStore: this.versionStore,
+      connLog: this.connLog,
+      journal: this.journal,
+      sendGuard: this.sendGuard,
+      naturalness: this.naturalness,
+      trace: this.trace,
+      ...(this.logger ? { logger: this.logger } : {}),
+      ...this.lineDefaults,
+      ...opts,
+      id
+    });
+    for (const ev of FORWARDED) {
+      (line as EventEmitter).on(ev, (...args: unknown[]) => (this as EventEmitter).emit(ev, line, ...args));
+    }
+    this.lines.set(id, line);
+    return line;
+  }
+
+  get(id: string): Line | undefined { return this.lines.get(id); }
+
+  /** Stops a line and forgets it (the session stays on disk). */
+  async remove(id: string): Promise<void> {
+    const line = this.lines.get(id);
+    if (!line) return;
+    await line.stop();
+    line.removeAllListeners();
+    this.lines.delete(id);
+  }
+
+  /**
+   * Starts every known line (and every saved session), one by one.
+   * @param opts.gapMs base pause between lines (plus up to 100% jitter)
+   * @param opts.optionsFor per-line options for saved sessions (phone, proxy…)
+   */
+  async startAll({ gapMs = 2500, optionsFor = () => ({}) }: { gapMs?: number; optionsFor?: (id: string) => LineOverrides } = {}): Promise<void> {
+    if (this.journal && !this.journal.started) this.journal.start();
+    if (this.connLog && !this.connLog.enabled) this.connLog.start();
+    for (const id of this.savedSessions()) this.add(id, optionsFor(id));
+    let first = true;
+    for (const line of this.lines.values()) {
+      if (!first) await sleep(gapMs + Math.floor(Math.random() * gapMs));
+      first = false;
+      await line.start().catch((err) => this.emit('warn', line, { code: 'START_FAILED', error: errorMessage(err) }));
+    }
+  }
+
+  /** Disconnects every line without touching sessions. */
+  async stopAll(): Promise<void> {
+    await Promise.all([...this.lines.values()].map((l) => l.stop()));
+    if (this.connLog) this.connLog.stop();
+    if (this.journal) this.journal.compact();
+  }
+
+  info(): LineInfo[] { return [...this.lines.values()].map((l) => l.info()); }
+}

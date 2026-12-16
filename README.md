@@ -1,17 +1,19 @@
 # wacable
 
-**Keep WhatsApp Web lines connected for months, not hours.**
+**A WhatsApp Web client built to stay connected for months, and to show you exactly what it is doing.**
 
-wacable is a production layer for unofficial WhatsApp Web clients on Node.js.
-It handles everything *around* the protocol that decides whether a line stays
-alive and unbanned: crash-safe sessions, reconnects that do not look like a bot,
-multi-line management, a write-ahead journal for incoming messages and
-human-paced sending.
+wacable is a WhatsApp Web (multi-device) client for Node.js, written in
+TypeScript. It speaks the protocol itself, and wraps it in everything that
+decides whether a line stays alive and unbanned in production: crash-safe
+sessions, reconnects that do not look like a bot, multi-line management, a
+write-ahead journal for incoming messages, human-paced sending, and a trace
+bus that measures every node on the wire.
 
-It is **transport-agnostic**. The protocol lives behind a small
-[transport interface](src/transport/transport.js); wacable ships with an
-adapter for [Baileys](https://github.com/WhiskeySockets/Baileys) 7, and nothing
-else in the library imports Baileys.
+```bash
+npm install wacable
+```
+
+That is all: no other client library to install first.
 
 > [!WARNING]
 > wacable is **not affiliated with, authorized, maintained, sponsored or
@@ -39,10 +41,9 @@ else in the library imports Baileys.
   - [Identity and version](#identity-and-version)
   - [Proxies](#proxies)
   - [Connection log](#connection-log)
-- [Using the building blocks with plain Baileys](#using-the-building-blocks-with-plain-baileys)
+  - [Observability: TraceBus](#observability-tracebus)
 - [Writing a transport](#writing-a-transport)
 - [API reference](#api-reference)
-- [What wacable replaces in Baileys](#what-wacable-replaces-in-baileys)
 - [Roadmap](#roadmap)
 - [Credits](#credits)
 - [License](#license)
@@ -52,27 +53,30 @@ else in the library imports Baileys.
 
 ## Why
 
-Baileys gives you the protocol. Running it in production is a different
-problem. These are real failures this code was written to fix, after months
-of running many lines at once:
+Speaking the protocol is the easy part. Running it in production is a
+different problem. These are real failures this code was written to fix,
+after months of running many lines at once:
 
-| What happens with plain Baileys | What wacable does |
+| What happens with a bare protocol client | What wacable does |
 |---|---|
 | The process dies while writing `creds.json`; the file is truncated and the next start silently creates a **new identity**. The line "logs out" for no visible reason. | Atomic writes with fsync, a backup copy, recovery from the backup, and a loud error instead of a silent new identity. |
 | A single slow ping kills the socket (30 s keepalive) → constant micro-drops. | Pings every 20-30 s, never closes on one failure, hard cut only after 3 min of silence. |
 | Every close reconnects in ~2 s, forever. A line that opens and drops after 5 s hammers the handshake. | Close classification, exponential backoff with jitter, reset only after 90 s of stable connection, long backoff after many failures. |
 | Two processes open the same session (overlapping deploy) and kick each other forever. | "Replaced" closes are counted; after 3 in 15 min the line holds for 30 min. |
 | A 401 right after pairing (or mid-handshake) deletes a perfectly good session. | Every 401 is verified with one more login before the session is wiped. |
-| More than 100 offline messages: Baileys asks for one batch and the line goes silent for hours (Baileys #2810). | Asks for the next batch whenever the server goes idle. |
+| More than 100 offline messages: the client asks for one batch and the line goes silent for hours. | Asks for the next batch whenever the server goes idle. |
 | The socket stays open but the server stops acking: messages "go out" and vanish. | Tracks every outgoing message until its ack; a deaf socket is reconnected. |
 | The process restarts while you are processing a message; WhatsApp will not deliver it again. | Write-ahead journal: messages are on disk before your code runs, and replayed after a restart. |
 | Fast replies, identical texts to many chats, cold messages → reports and bans. | SendGuard: replies only, human pacing, typing indicators, caps, broadcast detection, ramp-up for new links, back-off after server rejections. |
 | Every pairing announces locale `en`, country `US` and a random browser. | A coherent, stable identity per phone number. |
+| Something is slow or broken and all you have are logs. | `TraceBus`: every node in and out, query round-trips, message ack / delivery / read latency, p50 / p95 / p99. |
 
 ## Features
 
+- **Own protocol engine** — Noise handshake, binary node codec, multi-device messaging, app-state sync. Ships inside the package.
 - **`Line` / `LineManager`** — lifecycle state machine for one or many linked devices, staggered boot, orderly shutdown.
-- **`useFileAuthState`** — crash-safe, drop-in replacement for `useMultiFileAuthState` (same folder layout).
+- **`TraceBus`** — protocol-level observability with derived spans and latency percentiles, zero cost when unused.
+- **`useFileAuthState`** — crash-safe session storage (standard multi-file folder layout, existing folders load as is).
 - **Connection health** — tolerant keepalive, deaf-socket detection, offline-batch draining, close classification.
 - **`InboundJournal`** — write-ahead log for incoming messages with multi-part completion and replay.
 - **`SendGuard`** — rules that make a line send like a person, with `retryInMs` on every block that lifts by itself.
@@ -80,36 +84,36 @@ of running many lines at once:
 - **`VersionStore`** — one persistent WhatsApp Web version read from `web.whatsapp.com`, never going backwards.
 - **Identity** — stable browser fingerprint, country and language per phone number.
 - **`createProxyAgent`** — per-line SOCKS5 / HTTP proxy for both the socket and media.
-- **`MessageStore`** — bounded store for `getMessage` (Baileys 7 removed `makeInMemoryStore`).
+- **`MessageStore`** — bounded store of recent messages for decrypt retries.
 - **`ConnectionLog`** — daily NDJSON of opens/closes with summaries and mass-drop detection.
-- **Zero runtime dependencies** in the core. Baileys, `socks` and `https-proxy-agent` are optional peers.
+- **TypeScript first** — strict types for every event and option; ESM and CommonJS builds.
+- **Few dependencies** — `ws` and `protobufjs`. Proxies (`socks`, `https-proxy-agent`) and media helpers (`sharp`, `music-metadata`, …) are optional peers.
 
 ## Install
 
 ```bash
-npm install wacable @whiskeysockets/baileys@7.0.1
+npm install wacable
 # optional, only if you use proxies
 npm install socks             # socks5://
 npm install https-proxy-agent # http(s)://
 ```
 
-Requires Node.js 20 or newer. Pin Baileys to an exact version: a new release
-can change connection behaviour without notice.
+Requires Node.js 20 or newer.
 
 ## Quick start
 
 ```js
-const { LineManager, InboundJournal, SendGuard, NaturalnessChecker, installQuietLibsignal } = require('wacable');
-const { createBaileysTransport } = require('wacable/baileys');
+import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, TraceBus, installQuietLibsignal } from 'wacable';
+// CommonJS works too: const { LineManager, … } = require('wacable');
 
 installQuietLibsignal(); // keep session keys out of your logs
 
 const manager = new LineManager({
-  transport: await createBaileysTransport(),
   authRoot: './data/auth',                         // one folder per line
   journal: new InboundJournal({ dir: './data/journal' }),
   sendGuard: new SendGuard(),
-  naturalness: new NaturalnessChecker()
+  naturalness: new NaturalnessChecker(),
+  trace: new TraceBus()                            // optional: protocol metrics
 });
 
 manager.on('qr', (line, qr) => console.log(line.id, 'scan:', qr));
@@ -183,18 +187,20 @@ resets only after the connection has been open for 90 seconds.
 ### Sessions on disk
 
 ```js
-const { useFileAuthState } = require('wacable');
+import { useFileAuthState, createNativeTransport } from 'wacable';
+const transport = createNativeTransport();
 const { state, saveCreds, credsSource, clear } = await useFileAuthState('./auth/sales', {
   createCreds: transport.createCreds,   // a brand new identity, when there is none
   reviveKey: transport.reviveKey
 });
 ```
 
-Same layout as Baileys' `useMultiFileAuthState`, so existing folders load as is.
+`creds.json` plus one file per key: the standard multi-file layout, so
+existing session folders load as is.
 `credsSource` tells you what happened: `file`, `backup` (recovered),
 `new`, or `fresh_after_corrupt` (the line must be paired again; the broken file
-is kept as `creds.json.corrupt-<timestamp>`). Binary data is encoded in the
-same format as Baileys' `BufferJSON`, without importing Baileys.
+is kept as `creds.json.corrupt-<timestamp>`). Binary data is stored as
+`{ type: 'Buffer', data: <base64> }` (`BufferJSON`).
 
 ### Inbound journal
 
@@ -277,8 +283,7 @@ identityForPhone('5491100000000');
 
 The browser is picked deterministically from a pool of real
 OS / browser / version combinations, so a number always looks like the same
-computer. The Baileys adapter makes the login payload declare the language of
-the line's country.
+computer. The login payload declares the language of the line's country.
 
 `VersionStore` reads the current revision from `web.whatsapp.com/sw.js`,
 persists it, and only moves forward. The `LineManager` creates one per
@@ -307,32 +312,36 @@ log.summarize({ from: Date.now() - 7 * 864e5 });
 `massDrops` groups closes of several lines within 10 s: that is your proxy or
 your server, not the lines.
 
-## Using the building blocks with plain Baileys
+### Observability: TraceBus
 
-You do not have to adopt `Line`. Most pieces work on their own:
+Attach one `TraceBus` to a line or to the whole `LineManager` and every
+protocol node in and out lands on one timeline, with spans derived from it:
 
 ```js
-import makeWASocket from '@whiskeysockets/baileys';
-const { useFileAuthState, TtlCache, MessageStore, VersionStore, identityForPhone, createProxyAgent } = require('wacable');
-const { initAuthCreds } = await import('@whiskeysockets/baileys');
+import { TraceBus } from 'wacable';
+const trace = new TraceBus();
+const manager = new LineManager({ authRoot: './data/auth', trace });
 
-const { state, saveCreds } = await useFileAuthState('./auth', { createCreds: initAuthCreds });
-const store = new MessageStore();
-const id = identityForPhone('5491100000000');
-const agent = createProxyAgent(process.env.PROXY);
-
-const sock = makeWASocket({
-  auth: state,
-  browser: id.browser,
-  countryCode: id.country,
-  version: await new VersionStore({ file: './auth/.wa-version.json' }).get(),
-  msgRetryCounterCache: new TtlCache(),
-  getMessage: store.getMessage,
-  ...(agent ? { agent, fetchAgent: agent } : {})
+trace.on((e) => {
+  if (e.type === 'message') console.log(e.lineId, e.id, e.stage, `${e.ms} ms`); // sent → server_ack → delivered → read
+  if (e.type === 'iq' && e.ms > 2000) console.warn('slow query', e.xmlns, e.ms);
 });
-sock.ev.on('creds.update', saveCreds);
-sock.ev.on('messages.upsert', ({ messages }) => messages.forEach((m) => store.put(m)));
+
+trace.snapshot();
+// { frames: { in, out, bytesIn, bytesOut }, byTag: { message: {...}, receipt: {...} },
+//   iq: { 'w:p': { count, p50, p95, p99, errors }, … },
+//   messages: { sent, acked, rejected, delivered, read, pendingAck, ack: {p50,p95,…}, delivery: {…} } }
 ```
+
+| Event | When |
+|---|---|
+| `frame` | every decoded node, `dir: 'in' \| 'out'`, with its encoded size |
+| `iq` | a query got its answer: round-trip `ms`, `xmlns`, `ok` |
+| `message` | an outgoing message reached a new stage: `sent`, `server_ack`, `delivered`, `read`, `played`, `rejected` (with the server error code) |
+| `line` | lifecycle changes (`state`) on the same timeline |
+
+Nothing is computed unless a bus is attached, and a listener that throws can
+never break a connection.
 
 ## Writing a transport
 
@@ -341,15 +350,20 @@ A transport is an object with `createCreds()`, `reviveKey()`,
 `EventEmitter` that emits `qr`, `open`, `close`, `creds`, `messages`, `ack`
 and `offline:*`, and implements `status()`, `ping()`, `send()`, `presence()`,
 `read()`, `requestOfflineBatch()`, `requestPairingCode()`, `end()` and
-`logout()`. The full contract is documented in
-[`src/transport/transport.js`](src/transport/transport.js); the tests use an
-in-memory transport ([`test/helpers.js`](test/helpers.js)) you can copy.
+`logout()`. The full contract is typed in
+[`src/transport/transport.ts`](src/transport/transport.ts); the tests use an
+in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
+`createNativeTransport()` is wacable's own implementation and the default.
 
 ## API reference
 
 | Export | Kind | Purpose |
 |---|---|---|
 | `LineManager` | class | many lines, shared services, staggered boot |
+| `createNativeTransport` | function | wacable's own protocol engine (the default transport) |
+| `TraceBus` | class | protocol tracing, spans and latency snapshots |
+| `WacableError` | class | protocol errors with `output.statusCode` and the server node in `data` |
+| `createLogger` | function | dependency-free JSON logger (pino-compatible shape) |
 | `Line` | class | one linked device with lifecycle and guarded `send()` |
 | `useFileAuthState`, `hasSession` | function | crash-safe sessions |
 | `BufferJSON` | object | `replacer` / `reviver` / `stringify` / `parse` |
@@ -361,46 +375,32 @@ in-memory transport ([`test/helpers.js`](test/helpers.js)) you can copy.
 | `identityForPhone` | function | browser, country, language |
 | `createProxyAgent`, `proxyLabel` | function | per-line proxy |
 | `MessageStore`, `TtlCache` | class | `getMessage` store, retry cache |
-| `installQuietLibsignal` | function | filter libsignal key dumps from the console |
+| `installQuietLibsignal` | function | filter Signal session key dumps from the console (temporary, see roadmap) |
 | `CloseReason` | enum | close classification |
 | `core.*` | modules | lower-level pieces (`close`, `backoff`, `keepalive`, `ackWatch`, `offlineDrain`, `version`, `fingerprint`) |
-| `wacable/baileys` → `createBaileysTransport` | function | Baileys 7 adapter |
-
-## What wacable replaces in Baileys
-
-| Baileys | Status | wacable |
-|---|---|---|
-| `useMultiFileAuthState` | "not for production" per its own docs | `useFileAuthState` |
-| `makeInMemoryStore` | removed in v7 | `MessageStore` |
-| `fetchLatestBaileysVersion` | reads a JSON from the Baileys repo | `VersionStore` / `fetchWaWebVersion` |
-| `node-cache` for `msgRetryCounterCache` (as in the examples) | extra dependency | `TtlCache` |
-| `BufferJSON` | requires importing Baileys | `BufferJSON` (wire-compatible) |
-| built-in keepalive | drops on one slow ping | tolerant keepalive + 3 min hard cut |
-| single offline batch | stalls with > 100 pending (#2810) | offline drain |
-| good acks ignored | deaf sockets go unnoticed | ack watch |
-| locale `en` / country `US` | inconsistent identity | `identityForPhone` |
-| `https.globalAgent` proxy hacks | leak between lines | `createProxyAgent` |
 
 ## Roadmap
 
-The long-term goal is a **native transport** so wacable no longer needs
-Baileys at all. See [docs/ROADMAP.md](docs/ROADMAP.md) for the plan and
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit.
+Next up: wacable's own MIT Signal implementation, a rewrite of the core
+protocol modules with benchmarks, a slimmer protobuf schema, and the tooling
+that makes wacable worth choosing: a WhatsApp **simulator** for testing bots
+in CI without a phone, session record/replay, a Playwright-style automation
+API and a live inspector. See [docs/ROADMAP.md](docs/ROADMAP.md) and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Credits
 
-wacable stands on the work of **[WhiskeySockets/Baileys](https://github.com/WhiskeySockets/Baileys)**
-and its community, who reverse-engineered and maintain the WhatsApp Web
-protocol in JavaScript (MIT). Their copyright notice is kept in
-[LICENSE](LICENSE). Ideas for the keepalive and close handling come from
-[whatsmeow](https://github.com/tulir/whatsmeow).
+wacable's engine started from the protocol work of
+[WhiskeySockets/Baileys](https://github.com/WhiskeySockets/Baileys) (MIT) and
+is being rewritten module by module; see [NOTICE](NOTICE). Ideas for the
+keepalive and close handling come from [whatsmeow](https://github.com/tulir/whatsmeow).
 
 ## License
 
-[MIT](LICENSE). Note that Baileys depends on `libsignal`
-(WhiskeySockets/libsignal-node), which is **GPL-3.0**. wacable does not bundle
-it; it is installed by Baileys. Check what that means for you if you
-distribute a bundle or binary.
+[MIT](LICENSE). Until wacable's own Signal implementation lands, 1:1
+sessions use the `libsignal` npm package, which is **GPL-3.0**; it is a
+dependency, not bundled. No release is published to npm while that is the
+case.
 
 ## Disclaimer
 

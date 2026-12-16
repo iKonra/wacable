@@ -1,0 +1,529 @@
+/**
+ * One WhatsApp line (one linked device) with a proper lifecycle.
+ *
+ * States: idle -> connecting -> open -> (reconnecting | held | logged_out | banned) ... stopped
+ *
+ * Events:
+ *   'state'      (state, prev)
+ *   'qr'         (qr)
+ *   'open'       ({ me, linkedNow })
+ *   'close'      ({ reason, info, retryInMs })
+ *   'message'    (msg, { done(part?), replay })   incoming message (journaled if a journal is set)
+ *   'messages'   (upsert)                          raw upsert from the transport
+ *   'rejected'   ({ id, code })                    the server rejected an outgoing message
+ *   'held'       ({ reason, until })               not reconnecting for a while
+ *   'logged_out' ({ cause, verified })
+ *   'banned'     (info)
+ *   'warn'       ({ code, ...details })            keepalive failures, deaf socket, offline drain
+ */
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { CloseReason, classifyClose, describeClose, logoutCause, logoutVerdict, tempBanHoldMs, isProxyFailure, type CloseInfo, type LogoutCause, type LogoutVerdict } from '../core/close';
+import { reconnectDelay, ConflictTracker, StableTimer } from '../core/backoff';
+import { startKeepAlive, HARD_TIMEOUT_MS, type KeepAlive } from '../core/keepalive';
+import { startAckWatch, allowDeafReconnect, type AckWatch } from '../core/ack-watch';
+import { startOfflineDrain, type OfflineDrain } from '../core/offline-drain';
+import { TtlCache } from '../core/ttl-cache';
+import type { VersionStore } from '../core/version';
+import { useFileAuthState, type FileAuthState } from '../auth/file-auth-state';
+import { identityForPhone } from '../identity/fingerprint';
+import { createProxyAgent, proxyLabel } from '../net/proxy-agent';
+import { MessageStore } from '../store/message-store';
+import { NaturalnessError, type NaturalnessChecker } from '../send/naturalness';
+import type { SendGuard, SendCheckContext } from '../send/send-guard';
+import type { InboundJournal } from '../journal/inbound-journal';
+import type { ConnectionLog } from '../telemetry/conn-log';
+import { assertTransport, toJid, type Connection, type MessageKey, type MessagesUpsert, type Transport, type WaMessage } from '../transport/transport';
+import { noopLogger, type Logger } from '../util/logger';
+import type { TraceBus } from '../trace/bus';
+import { createNativeTransport } from '../transport/native';
+
+const META_FILE = 'wacable.json';
+
+let sharedTransport: Transport | null = null;
+/** One engine transport per process, created on first use. */
+export function defaultTransport(): Transport {
+  if (!sharedTransport) sharedTransport = createNativeTransport();
+  return sharedTransport;
+}
+const MEDIA_KINDS = ['image', 'video', 'audio', 'sticker', 'document'] as const;
+
+export type ContentKind = typeof MEDIA_KINDS[number] | 'text';
+export type LineState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'held' | 'logged_out' | 'banned' | 'stopped';
+
+export function kindOf(content: unknown): ContentKind {
+  if (!content || typeof content !== 'object') return 'text';
+  const c = content as Record<string, unknown>;
+  return MEDIA_KINDS.find((k) => c[k]) || 'text';
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => { const t = setTimeout(r, ms); if (t.unref) t.unref(); });
+
+export interface LineOptions {
+  /** unique line id (also the session folder name) */
+  id: string;
+  /** defaults to wacable's own engine */
+  transport?: Transport;
+  /** session folder */
+  authDir: string;
+  /** phone number, used for a coherent identity */
+  phone?: string | null;
+  /** socks5:// or http(s):// URL */
+  proxy?: string | null;
+  logger?: Logger;
+  versionStore?: VersionStore | null;
+  connLog?: ConnectionLog | null;
+  journal?: InboundJournal | null;
+  sendGuard?: SendGuard | null;
+  naturalness?: NaturalnessChecker | null;
+  /** records every protocol node and derived spans (see wacable/trace) */
+  trace?: TraceBus | null;
+  /** delete the session after a CONFIRMED logout (default true) */
+  clearAuthOnLogout?: boolean;
+  /** journal entries younger than this are left to the live flow (default 30 s) */
+  replayMinAgeMs?: number;
+}
+
+export interface SendOptions {
+  /** skip naturalness warnings ("send anyway") */
+  force?: boolean;
+  /** show typing/recording before sending (default true) */
+  typing?: boolean;
+  /** extra SendGuard context (solo, dailyBonus, lastDirection…) */
+  guard?: Partial<SendCheckContext>;
+  /** passed to the transport as is */
+  sendOptions?: Record<string, any>;
+}
+
+export interface MessageContext { replay: boolean; done: (part?: string) => void }
+
+export interface LineInfo {
+  id: string;
+  state: LineState;
+  me: { id: string; name?: string } | null;
+  phone: string | null;
+  connectedAt: number | null;
+  linkedAt: number | null;
+  attempts: number;
+  proxy: string;
+  restrictedUntil: number;
+}
+
+export interface LineEvents {
+  state: [state: LineState, prev: LineState];
+  qr: [qr: string];
+  open: [info: { me: LineInfo['me']; linkedNow: boolean }];
+  close: [info: { reason: CloseReason; info: CloseInfo; retryInMs: number | null }];
+  message: [msg: WaMessage, ctx: MessageContext];
+  messages: [upsert: MessagesUpsert];
+  rejected: [info: { id: string; code: string }];
+  held: [info: { reason: CloseReason; until: number }];
+  logged_out: [info: { cause: LogoutCause; verified: boolean }];
+  banned: [info: CloseInfo];
+  warn: [info: { code: string; [k: string]: unknown }];
+}
+
+type LineError = Error & { code?: string };
+
+export class Line extends EventEmitter<LineEvents> {
+  id: string;
+  transport: Transport;
+  authDir: string;
+  phone: string | null;
+  proxy: string | null;
+  logger: Logger;
+  versionStore: VersionStore | null;
+  connLog: ConnectionLog | null;
+  journal: InboundJournal | null;
+  sendGuard: SendGuard | null;
+  naturalness: NaturalnessChecker | null;
+  trace: TraceBus | null;
+  clearAuthOnLogout: boolean;
+  replayMinAgeMs: number;
+  state: LineState = 'idle';
+  me: LineInfo['me'] = null;
+  connectedAt = 0;
+  closedAt = 0;
+  attempts = 0;
+  messageStore = new MessageStore();
+  retryCache = new TtlCache();
+
+  private _health: { _logoutSuspectAt?: number; _deafAt?: number | null } = {};
+  private _conflicts = new ConflictTracker();
+  private _stable: StableTimer;
+  private _conn: Connection | null = null;
+  private _auth: FileAuthState | null = null;
+  private _gen = 0;
+  private _timer: ReturnType<typeof setTimeout> | null = null;
+  private _pairing = false;
+  private _manualLogout = false;
+  private _meta: { linkedAt?: number; phone?: string | null };
+  private _keepalive: KeepAlive | null = null;
+  private _ack: AckWatch | null = null;
+  private _drain: OfflineDrain | null = null;
+  private _ownIds = new Set<string>();
+
+  constructor({
+    id, transport, authDir, phone = null, proxy = null, logger = noopLogger,
+    versionStore = null, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null,
+    clearAuthOnLogout = true, replayMinAgeMs = 30000
+  }: LineOptions) {
+    super();
+    if (!id) throw new TypeError('Line: id is required');
+    if (!authDir) throw new TypeError('Line: authDir is required');
+    this.id = String(id);
+    this.transport = assertTransport(transport ?? defaultTransport());
+    this.authDir = authDir;
+    this.phone = phone;
+    this.proxy = proxy;
+    this.logger = logger;
+    this.versionStore = versionStore;
+    this.connLog = connLog;
+    this.journal = journal;
+    this.sendGuard = sendGuard;
+    this.naturalness = naturalness;
+    this.trace = trace;
+    this.clearAuthOnLogout = clearAuthOnLogout;
+    this.replayMinAgeMs = replayMinAgeMs;
+    this._stable = new StableTimer({ onStable: () => { this.attempts = 0; } });
+    this._meta = this._readMeta();
+  }
+
+  // ---- metadata kept next to the session (linkedAt, phone) ----
+  private _readMeta(): { linkedAt?: number; phone?: string | null } {
+    try { return JSON.parse(fs.readFileSync(path.join(this.authDir, META_FILE), 'utf8')) || {}; } catch { return {}; }
+  }
+
+  private _writeMeta(patch: { linkedAt?: number; phone?: string | null }): void {
+    this._meta = { ...this._meta, ...patch };
+    try {
+      fs.mkdirSync(this.authDir, { recursive: true });
+      fs.writeFileSync(path.join(this.authDir, META_FILE), JSON.stringify(this._meta, null, 2));
+    } catch { /* best effort */ }
+  }
+
+  get linkedAt(): number { return this._meta.linkedAt || 0; }
+
+  private _setState(next: LineState): void {
+    if (next === this.state) return;
+    const prev = this.state;
+    this.state = next;
+    if (this.trace) this.trace.line(this.id, 'state', { state: next, prev });
+    this.emit('state', next, prev);
+  }
+
+  private _clearTimer(): void { if (this._timer) clearTimeout(this._timer); this._timer = null; }
+
+  private _schedule(ms: number, state: LineState = 'reconnecting'): void {
+    this._clearTimer();
+    this._setState(state);
+    this._timer = setTimeout(() => { this._timer = null; void this._connect(); }, ms);
+    if (this._timer.unref) this._timer.unref();
+  }
+
+  /** Connects (or reconnects). Resolves once the connection attempt started. */
+  async start(): Promise<void> {
+    if (this.state === 'connecting' || this.state === 'open') return;
+    this._manualLogout = false;
+    await this._connect();
+  }
+
+  private async _connect(): Promise<void> {
+    if (this.state === 'stopped' || this.state === 'banned') return;
+    this._clearTimer();
+    this._setState('connecting');
+    const gen = ++this._gen;
+    try {
+      const auth = await useFileAuthState(this.authDir, {
+        createCreds: this.transport.createCreds,
+        reviveKey: this.transport.reviveKey,
+        logger: this.logger
+      });
+      if (gen !== this._gen) return;
+      this._auth = auth;
+      if (auth.credsSource === 'fresh_after_corrupt') this.emit('warn', { code: 'CREDS_CORRUPT' });
+      const version = this.versionStore ? await this.versionStore.get() : undefined;
+      if (gen !== this._gen) return;
+      const conn = await this.transport.connect({
+        lineId: this.id,
+        auth: auth.state,
+        identity: identityForPhone(this.phone || this._meta.phone || this.id),
+        agent: createProxyAgent(this.proxy),
+        version: version || undefined,
+        getMessage: this.messageStore.getMessage,
+        retryCache: this.retryCache as TtlCache,
+        hardTimeoutMs: HARD_TIMEOUT_MS,
+        logger: this.logger,
+        ...(this.trace ? { trace: this.trace.hookFor(this.id) } : {})
+      });
+      if (gen !== this._gen) { conn.end(); return; }
+      this._conn = conn;
+      this._wire(conn, gen);
+    } catch (err) {
+      if (gen !== this._gen) return;
+      this.logger.error({ err, lineId: this.id }, 'connect failed');
+      void this._onClose(null, err, gen);
+    }
+  }
+
+  private _wire(conn: Connection, gen: number): void {
+    const live = <A extends unknown[]>(fn: (...args: A) => void) => (...args: A) => { if (gen === this._gen) fn(...args); };
+    conn.on('creds', live(() => { this._auth?.saveCreds().catch((err) => this.logger.warn({ err, lineId: this.id }, 'could not save creds')); }));
+    conn.on('qr', live((qr: string) => { this._pairing = true; this.emit('qr', qr); }));
+    conn.on('open', live((info?: { me?: LineInfo['me'] }) => this._onOpen(conn, info)));
+    conn.on('close', live((err: unknown) => { void this._onClose(conn, err, gen); }));
+    conn.on('messages', live((up: MessagesUpsert) => this._onMessages(up)));
+    conn.on('ack', live(({ id, error }: { id: string; error?: string }) => {
+      if (this._ack) this._ack.acked(id);
+      if (error) {
+        if (this.sendGuard) this.sendGuard.noteServerRejection(this.id, error);
+        this.emit('rejected', { id, code: error });
+      }
+    }));
+    conn.on('offline:preview', live(() => this._drain && this._drain.preview()));
+    conn.on('offline:activity', live(() => this._drain && this._drain.activity()));
+    conn.on('offline:complete', live(() => this._drain && this._drain.complete()));
+  }
+
+  private _onOpen(conn: Connection, { me }: { me?: LineInfo['me'] } = {}): void {
+    const now = Date.now();
+    const downMs = this.closedAt ? now - this.closedAt : null;
+    const linkedNow = this._pairing;
+    this._pairing = false;
+    this.me = me || null;
+    this.connectedAt = now;
+    this._health._logoutSuspectAt = 0;
+    if (linkedNow) this._writeMeta({ linkedAt: now, phone: this.phone || (me && me.id ? String(me.id).split(/[:@]/)[0] : null) });
+    this._setState('open');
+    this._stable.arm();
+
+    this._keepalive = startKeepAlive({
+      ping: (ms) => conn.ping(ms),
+      status: () => conn.status(),
+      onFail: (i) => this.emit('warn', { code: 'KEEPALIVE_FAIL', ...i }),
+      onRestore: (i) => this.emit('warn', { code: 'KEEPALIVE_RESTORED', ...i })
+    });
+    this._ack = startAckWatch({
+      isOpen: () => conn.status() === 'open',
+      onDeaf: (i) => {
+        this.emit('warn', { code: 'DEAF_SOCKET', ...i });
+        if (allowDeafReconnect(this._health)) conn.end(new Error('deaf socket'));
+      }
+    });
+    this._drain = startOfflineDrain({
+      requestBatch: () => conn.requestOfflineBatch(),
+      onRequest: (i) => this.emit('warn', { code: 'OFFLINE_BATCH_REQUESTED', ...i }),
+      onFail: (i) => this.emit('warn', { code: 'OFFLINE_BATCH_FAILED', ...i })
+    });
+
+    if (this.connLog) this.connLog.record({ t: 'open', lineId: this.id, downMs, proxy: proxyLabel(this.proxy) });
+    this.emit('open', { me: this.me, linkedNow });
+    this._replayJournal();
+  }
+
+  private _teardown(): void {
+    this._stable.disarm();
+    if (this._keepalive) this._keepalive.stop();
+    if (this._ack) this._ack.stop();
+    if (this._drain) this._drain.stop();
+    this._keepalive = null;
+    this._ack = null;
+    this._drain = null;
+  }
+
+  private async _onClose(conn: Connection | null, err: unknown, gen: number): Promise<void> {
+    if (gen !== this._gen && conn) return;
+    this._teardown();
+    this._conn = null;
+    const wasOpen = this.state === 'open';
+    const upMs = wasOpen && this.connectedAt ? Date.now() - this.connectedAt : null;
+    this.connectedAt = 0;
+    this.closedAt = Date.now();
+    const info = describeClose(err);
+    const reason = classifyClose(info);
+    if (this.connLog) {
+      this.connLog.record({
+        t: 'close', lineId: this.id, code: info.statusCode, reason: info.conflictType || info.failureReason || info.message,
+        kind: reason, upMs, established: wasOpen, proxy: proxyLabel(this.proxy),
+        proxyFault: isProxyFailure({ reason: info.message, statusCode: info.statusCode, pairing: this._pairing, hasProxy: !!this.proxy, established: wasOpen })
+      });
+    }
+    if (this.state === 'stopped') return;
+
+    let retryInMs: number | null = null;
+    switch (reason) {
+      case CloseReason.BANNED:
+        this._setState('banned');
+        this.emit('banned', info);
+        break;
+      case CloseReason.TEMP_BANNED:
+        retryInMs = tempBanHoldMs(info.expireSec);
+        this.emit('held', { reason, until: Date.now() + retryInMs });
+        this._schedule(retryInMs, 'held');
+        break;
+      case CloseReason.LOGGED_OUT:
+      case CloseReason.MULTIDEVICE_MISMATCH: {
+        const verdict: LogoutVerdict = reason === CloseReason.MULTIDEVICE_MISMATCH
+          ? { action: 'confirm', verified: false }
+          : logoutVerdict(this._health, { manual: this._manualLogout });
+        if (verdict.action === 'verify') {
+          retryInMs = verdict.delayMs;
+          this._schedule(retryInMs);
+          break;
+        }
+        this._setState('logged_out');
+        if (this.clearAuthOnLogout && this._auth) await this._auth.clear().catch(() => {});
+        this._meta = {};
+        this.emit('logged_out', { cause: logoutCause(info), verified: verdict.verified });
+        break;
+      }
+      case CloseReason.REPLACED: {
+        const c = this._conflicts.note();
+        retryInMs = c.hold ? c.holdMs : reconnectDelay(this.attempts++);
+        if (c.hold) this.emit('held', { reason, until: Date.now() + retryInMs });
+        this._schedule(retryInMs, c.hold ? 'held' : 'reconnecting');
+        break;
+      }
+      case CloseReason.RESTART_REQUIRED:
+        retryInMs = 500;
+        this._schedule(retryInMs);
+        break;
+      case CloseReason.BAD_VERSION:
+        if (this.versionStore) this.versionStore.invalidate();
+        retryInMs = reconnectDelay(this.attempts++);
+        this._schedule(retryInMs);
+        break;
+      default:
+        retryInMs = reconnectDelay(this.attempts++);
+        this._schedule(retryInMs);
+    }
+    this.emit('close', { reason, info, retryInMs });
+  }
+
+  private _onMessages(up: MessagesUpsert): void {
+    this.emit('messages', up);
+    const live = up && up.type === 'notify';
+    for (const msg of (up && up.messages) || []) {
+      if (!msg || !msg.key) continue;
+      this.messageStore.put(msg);
+      const chat = msg.key.remoteJid || '';
+      if (msg.key.fromMe) {
+        // Sent from the phone or another client: counts for the line's caps too.
+        if (live && this.sendGuard && !this._ownIds.has(msg.key.id || '')) {
+          this.sendGuard.recordSend({ lineId: this.id, chat, kind: kindOf(msg.message), external: true });
+        }
+        continue;
+      }
+      if (!live) continue;
+      if (this.sendGuard) this.sendGuard.recordIncoming(this.id, chat);
+      if (this.naturalness) this.naturalness.recordIncoming(this.id, chat);
+      if (this.journal) this.journal.add(this.id, msg);
+      this.emit('message', msg, { replay: false, done: (part) => this.journal && this.journal.done(this.id, msg.key.id, part) });
+    }
+  }
+
+  private _replayJournal(): void {
+    const journal = this.journal;
+    if (!journal) return;
+    for (const entry of journal.pendingFor(this.id, { minAgeMs: this.replayMinAgeMs })) {
+      if (entry.fromDisk) journal.noteTry(entry);
+      const msg = journal.toMessage(entry);
+      if (!msg) { journal.discard(entry); continue; }
+      this.emit('message', msg, { replay: true, done: (part) => journal.done(this.id, entry.key.id, part) });
+    }
+  }
+
+  /**
+   * Sends a message through the guards.
+   * @param chat phone number or JID
+   * @param content transport message content, e.g. { text: 'hi' }
+   */
+  async send(chat: string, content: Record<string, any>, { force = false, typing = true, guard = {}, sendOptions }: SendOptions = {}): Promise<WaMessage | undefined> {
+    if (!this._conn || this.state !== 'open') {
+      const err: LineError = new Error('The line is not connected');
+      err.code = 'LINE_OFFLINE';
+      throw err;
+    }
+    const jid = toJid(chat);
+    const kind = kindOf(content);
+    const text: string | undefined = content.text != null ? content.text : content.caption;
+
+    if (this.naturalness && !force && kind !== 'sticker') {
+      const warnings = this.naturalness.check({ lineId: this.id, chat: jid, kind, text });
+      const blocking = warnings.filter((w) => w.level === 'warn');
+      if (blocking.length) throw new NaturalnessError(blocking);
+    }
+    if (this.sendGuard) {
+      this.sendGuard.check({ lineId: this.id, chat: jid, connectedAt: this.connectedAt, linkedAt: this.linkedAt, text, kind, ...guard });
+    }
+
+    const run = async () => {
+      const conn = this._conn;
+      if (!conn || conn.status() !== 'open') throw Object.assign(new Error('The line disconnected'), { code: 'LINE_OFFLINE' });
+      if (typing) {
+        const ms = this.sendGuard ? this.sendGuard.typingDurationMs(kind, text) : 1200;
+        await conn.presence(jid, kind === 'audio' ? 'recording' : 'composing').catch(() => {});
+        await sleep(ms);
+        await conn.presence(jid, 'paused').catch(() => {});
+      }
+      const msg = await conn.send(jid, content, sendOptions);
+      const id = msg && msg.key && msg.key.id;
+      if (id) {
+        this._ownIds.add(id);
+        if (this._ownIds.size > 2000) this._ownIds.delete(this._ownIds.values().next().value as string);
+        if (this._ack) this._ack.sent(id);
+      }
+      if (msg) this.messageStore.put(msg);
+      if (this.sendGuard) this.sendGuard.recordSend({ lineId: this.id, chat: jid, text, kind });
+      if (this.naturalness) this.naturalness.record({ lineId: this.id, chat: jid, kind, text });
+      return msg;
+    };
+    return this.sendGuard ? this.sendGuard.enqueue(this.id, run) : run();
+  }
+
+  /** Marks messages as read. */
+  read(keys: MessageKey[]): Promise<void> { return this._conn ? this._conn.read(keys) : Promise.resolve(); }
+
+  /** Pairing by code instead of QR. Call after start(), before the QR is scanned. */
+  async requestPairingCode(phone: string | null = this.phone): Promise<string> {
+    if (!this._conn) throw new Error('Call start() first');
+    if (!phone) throw new Error('A phone number is required to pair by code');
+    this._pairing = true;
+    return this._conn.requestPairingCode(phone);
+  }
+
+  /** Disconnects without touching the session (it can be resumed with start()). */
+  async stop(): Promise<void> {
+    this._clearTimer();
+    this._gen++;
+    this._setState('stopped');
+    this._teardown();
+    const conn = this._conn;
+    this._conn = null;
+    if (conn) conn.end();
+  }
+
+  /** Unlinks the device and deletes the session. */
+  async logout(): Promise<void> {
+    this._manualLogout = true;
+    if (this._conn) await this._conn.logout().catch(() => {});
+    this._clearTimer();
+    this._gen++;
+    this._teardown();
+    this._conn = null;
+    if (this._auth) await this._auth.clear().catch(() => {});
+    this._meta = {};
+    this._setState('logged_out');
+  }
+
+  /** Snapshot for dashboards. */
+  info(): LineInfo {
+    return {
+      id: this.id, state: this.state, me: this.me, phone: this.phone || this._meta.phone || null,
+      connectedAt: this.connectedAt || null, linkedAt: this.linkedAt || null, attempts: this.attempts,
+      proxy: proxyLabel(this.proxy), restrictedUntil: this.sendGuard ? this.sendGuard.restrictedUntil(this.id) : 0
+    };
+  }
+}
