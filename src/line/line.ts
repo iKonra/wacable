@@ -78,7 +78,7 @@ export interface LineOptions {
   journal?: InboundJournal | null;
   sendGuard?: SendGuard | null;
   naturalness?: NaturalnessChecker | null;
-  /** records every protocol node and derived spans (see wacable/trace) */
+  /** records every protocol node and derived spans (see TraceBus) */
   trace?: TraceBus | null;
   /** delete the session after a CONFIRMED logout (default true) */
   clearAuthOnLogout?: boolean;

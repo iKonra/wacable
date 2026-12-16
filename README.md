@@ -9,11 +9,13 @@ sessions, reconnects that do not look like a bot, multi-line management, a
 write-ahead journal for incoming messages, human-paced sending, and a trace
 bus that measures every node on the wire.
 
-```bash
-npm install wacable
-```
+It is a complete client on its own: the protocol engine and the Signal
+end-to-end encryption are wacable's own code (MIT). The only runtime
+dependencies are `ws` and `protobufjs`.
 
-That is all: no other client library to install first.
+> [!NOTE]
+> **Status: 0.2.0 in development, not on npm yet.** Install it from source
+> (see [Install](#install)). The API below is what the code does today.
 
 > [!WARNING]
 > wacable is **not affiliated with, authorized, maintained, sponsored or
@@ -31,6 +33,7 @@ That is all: no other client library to install first.
 - [Features](#features)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [How it is built](#how-it-is-built)
 - [Concepts](#concepts)
   - [Lines and the LineManager](#lines-and-the-linemanager)
   - [Close reasons and reconnects](#close-reasons-and-reconnects)
@@ -42,8 +45,10 @@ That is all: no other client library to install first.
   - [Proxies](#proxies)
   - [Connection log](#connection-log)
   - [Observability: TraceBus](#observability-tracebus)
+  - [Signal sessions](#signal-sessions)
 - [Writing a transport](#writing-a-transport)
 - [API reference](#api-reference)
+- [Development](#development)
 - [Roadmap](#roadmap)
 - [Credits](#credits)
 - [License](#license)
@@ -89,15 +94,28 @@ after months of running many lines at once:
 - **`MessageStore`** — bounded store of recent messages for decrypt retries.
 - **`ConnectionLog`** — daily NDJSON of opens/closes with summaries and mass-drop detection.
 - **TypeScript first** — strict types for every event and option; ESM and CommonJS builds.
-- **Few dependencies** — `ws` and `protobufjs`. Proxies (`socks`, `https-proxy-agent`) and media helpers (`sharp`, `music-metadata`, …) are optional peers.
+- **Two runtime dependencies** — `ws` and `protobufjs`. Proxies (`socks`, `https-proxy-agent`) and media helpers (`sharp`, `jimp`, `music-metadata`, `link-preview-js`, `audio-decode`) are optional peers.
 
 ## Install
 
+wacable is not published to npm yet. Until 0.2.0 is, build it from source:
+
 ```bash
-npm install wacable
-# optional, only if you use proxies
-npm install socks             # socks5://
-npm install https-proxy-agent # http(s)://
+git clone https://github.com/iKonra/wacable.git
+cd wacable
+npm install
+npm run build          # dist/: ESM + CommonJS + type declarations
+
+# then, in your project
+npm install ../wacable
+```
+
+Optional peers, only if you use them:
+
+```bash
+npm install socks             # socks5:// proxies
+npm install https-proxy-agent # http(s):// proxies
+npm install sharp             # image thumbnails (or jimp)
 ```
 
 Requires Node.js 20 or newer.
@@ -133,6 +151,46 @@ await manager.startAll(); // also resumes every saved session found in authRoot
 ```
 
 A complete example lives in [`examples/basic.js`](examples/basic.js).
+
+## How it is built
+
+```
+your code
+   │
+LineManager ─ Line            lifecycle, reconnects, journal, SendGuard     src/line, src/core, …
+   │
+Transport                     a small typed contract                        src/transport
+   │
+createNativeTransport()       the default implementation
+   │
+engine                        Noise · binary nodes · messaging · app state  src/engine
+   │
+signal                        X25519/XEdDSA · X3DH · Double Ratchet         src/signal
+   │
+WebSocket ──► web.whatsapp.com          TraceBus taps every node in and out
+```
+
+| Layer | What it is |
+|---|---|
+| `src/line`, `src/core`, … | the production layer: everything in [Why](#why) |
+| `src/transport` | the `Transport` contract and the native transport; swap it for tests |
+| `src/engine` | the protocol engine, started from Baileys 7.0.1 (MIT) and being rewritten module by module in TypeScript |
+| `src/signal` | wacable's own Signal protocol implementation, in TypeScript |
+| `src/crypto` | HKDF, MD5, app-state keys and LT-hash on `node:crypto` |
+| `src/trace` | `TraceBus` |
+
+What the crypto is checked against:
+
+- **Signal**: conversations in both directions against the reference
+  JavaScript library, a session started by one implementation and continued
+  by the other, byte-identical session records and wire messages, and XEdDSA
+  signatures against a Rust implementation.
+- **Primitives**: HKDF, MD5, app-state keys and LT-hash byte for byte against
+  the previous implementation.
+- **Live**: a throwaway identity completes the Noise handshake with the real
+  servers, server certificate chain verified, and receives a QR.
+
+More detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Concepts
 
@@ -276,9 +334,9 @@ Started automatically for every open line:
 ### Identity and version
 
 ```js
-const { identityForPhone, VersionStore } = require('wacable');
+import { identityForPhone } from 'wacable';
 identityForPhone('5491100000000');
-// { browser: ['Windows', 'Edge', '10.0.26100'], country: 'AR', language: 'es' }
+// { browser: ['Mac OS', 'Chrome', '14.7.1'], country: 'AR', language: 'es' }
 ```
 
 The browser is picked deterministically from a pool of real
@@ -343,6 +401,31 @@ trace.snapshot();
 Nothing is computed unless a bus is attached, and a listener that throws can
 never break a connection.
 
+### Signal sessions
+
+End-to-end encryption runs on wacable's own implementation (`src/signal`):
+X25519 and XEdDSA, X3DH to open sessions, the Double Ratchet for messages, and
+sender keys for groups. You do not call it directly; `Line` does. It matters
+in three ways:
+
+- **No re-pairing.** Sessions are stored in the same JSON format as before,
+  so existing auth folders keep working.
+- **Stricter checks.** The server's Noise certificate chain and the signed
+  pre-key of every contact's bundle are verified. A failed decryption attempt
+  works on a copy of the session, so it never leaves a half-advanced ratchet
+  behind. MACs compare in constant time.
+- **Quiet.** Session state, which includes private keys, is never printed;
+  `util.inspect` shows only `<SessionEntry [baseKey=…]>`.
+
+The layer is exported as `signal` for tools and tests:
+
+```js
+import { signal } from 'wacable';
+const { pubKey, privKey } = signal.curve.generateKeyPair();
+const sig = signal.curve.calculateSignature(privKey, Buffer.from('hello'));
+signal.curve.verifySignature(pubKey, Buffer.from('hello'), sig); // true
+```
+
 ## Writing a transport
 
 A transport is an object with `createCreds()`, `reviveKey()`,
@@ -360,7 +443,8 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 | Export | Kind | Purpose |
 |---|---|---|
 | `LineManager` | class | many lines, shared services, staggered boot |
-| `createNativeTransport` | function | wacable's own protocol engine (the default transport) |
+| `createNativeTransport`, `defaultTransport` | function | wacable's own protocol engine (the default transport) |
+| `assertTransport`, `toJid` | function | transport contract check, phone → JID |
 | `TraceBus` | class | protocol tracing, spans and latency snapshots |
 | `WacableError` | class | protocol errors with `output.statusCode` and the server node in `data` |
 | `createLogger` | function | dependency-free JSON logger (pino-compatible shape) |
@@ -368,9 +452,11 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 | `useFileAuthState`, `hasSession` | function | crash-safe sessions |
 | `BufferJSON` | object | `replacer` / `reviver` / `stringify` / `parse` |
 | `InboundJournal` | class | write-ahead journal |
-| `SendGuard`, `SendBlockedError` | class | sending rules |
-| `NaturalnessChecker`, `NaturalnessError` | class | message style warnings |
-| `ConnectionLog`, `summarize` | class / fn | connection telemetry |
+| `SendGuard`, `SendBlockedError`, `DEFAULT_LIMITS` | class / object | sending rules and their defaults |
+| `typingDurationMs`, `textFingerprint`, `mediaFingerprint` | function | typing time and broadcast detection helpers |
+| `NaturalnessChecker`, `NaturalnessError`, `DEFAULT_CONFIG` | class / object | message style warnings and their defaults |
+| `templateOf`, `kindOf` | function | message template and content-kind helpers |
+| `ConnectionLog`, `summarize`, `normalizeReason` | class / fn | connection telemetry |
 | `VersionStore`, `fetchWaWebVersion` | class / fn | WhatsApp Web version |
 | `identityForPhone` | function | browser, country, language |
 | `createProxyAgent`, `proxyLabel` | function | per-line proxy |
@@ -379,13 +465,30 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 | `CloseReason` | enum | close classification |
 | `core.*` | modules | lower-level pieces (`close`, `backoff`, `keepalive`, `ackWatch`, `offlineDrain`, `version`, `fingerprint`) |
 
+## Development
+
+```bash
+npm run check      # typecheck + tests + build (what CI runs on Node 20, 22, 24)
+npm test           # unit and cross-implementation tests (vitest)
+npm run test:live  # live smoke test: real servers, throwaway identity, expects a QR
+npm run build      # dist/ with tsup
+```
+
+The cross-implementation tests use reference libraries installed as dev
+dependencies only; none of them ships in the package.
+
 ## Roadmap
 
-Next up: a rewrite of the core protocol modules with benchmarks, a slimmer protobuf schema, and the tooling
-that makes wacable worth choosing: a WhatsApp **simulator** for testing bots
-in CI without a phone, session record/replay, a Playwright-style automation
-API and a live inspector. See [docs/ROADMAP.md](docs/ROADMAP.md) and
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+| Phase | Status |
+|---|---|
+| F0 — TypeScript base, ESM + CommonJS builds | done |
+| F1 — own engine, native transport, `TraceBus` | done |
+| F2 — own Signal implementation (MIT) | done |
+| F3 — core rewrite with benchmarks (binary codec, Noise, socket), slimmer protobuf schema | next |
+| F4 — the tooling: exporters for traces, a WhatsApp **simulator** to test bots in CI without a phone, session record/replay, a Playwright-style automation API, a live inspector | planned |
+| F5 — 0.2.0 on npm, pluggable session storage, persistent outbound queue | planned |
+
+Details in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Credits
 

@@ -31,8 +31,8 @@ export { VersionStore, fetchWaWebVersion } from './core/version';
 export { CloseReason } from './core/close';
 export { identityForPhone } from './identity/fingerprint';
 
-/** Lower-level modules, for custom pipelines. */
 /** The Signal protocol layer (MIT): sessions, curve, records. */
 export * as signal from './signal/index';
 
+/** Lower-level modules, for custom pipelines. */
 export const core = { close, backoff, keepalive, ackWatch, offlineDrain, version, fingerprint };
