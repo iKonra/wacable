@@ -1,9 +1,17 @@
 {
   "name": "wacable",
-  "version": "0.2.0-dev",
-  "description": "WhatsApp Web client built for production: crash-safe sessions, smart reconnects, multi-line management, inbound journal, human-paced sending and first-class observability.",
+  "version": "0.2.0",
+  "description": "WhatsApp Web client for Node.js with its own protocol engine and Signal encryption (MIT, TypeScript): crash-safe sessions, smart reconnects, multi-line management, inbound journal, human-paced sending and protocol-level tracing.",
   "license": "MIT",
   "author": "conrado denapoli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iKonra/wacable.git"
+  },
+  "homepage": "https://github.com/iKonra/wacable#readme",
+  "bugs": {
+    "url": "https://github.com/iKonra/wacable/issues"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -35,6 +43,9 @@
   "engines": {
     "node": ">=20"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc -p . && tsc -p tsconfig.test.json",
@@ -47,13 +58,21 @@
   "keywords": [
     "whatsapp",
     "whatsapp-web",
+    "whatsapp-api",
+    "whatsapp-bot",
+    "whatsapp-client",
     "multi-device",
+    "baileys",
+    "signal-protocol",
+    "chatbot",
     "bot",
     "automation",
     "reconnect",
     "session",
     "observability",
-    "testing"
+    "prometheus",
+    "testing",
+    "typescript"
   ],
   "peerDependencies": {
     "audio-decode": "*",

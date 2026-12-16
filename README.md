@@ -1,6 +1,30 @@
 # wacable
 
+[![npm](https://img.shields.io/npm/v/wacable.svg)](https://www.npmjs.com/package/wacable)
+[![CI](https://github.com/iKonra/wacable/actions/workflows/ci.yml/badge.svg)](https://github.com/iKonra/wacable/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)
+![types](https://img.shields.io/badge/types-TypeScript-3178c6.svg)
+![runtime deps](https://img.shields.io/badge/runtime%20deps-2-informational.svg)
+
 **A WhatsApp Web client built to stay connected for months, and to show you exactly what it is doing.**
+
+```bash
+npm install wacable
+```
+
+```js
+import { LineManager, textOf } from 'wacable';
+
+const manager = new LineManager({ authRoot: './auth' });   // sessions survive restarts and crashes
+manager.on('qr', (line, qr) => console.log('scan with WhatsApp > Linked devices:', qr));
+manager.on('message', async (line, msg) => {
+  if (textOf(msg) === 'ping') await line.send(msg.key.remoteJid, { text: 'pong' });
+});
+
+manager.add('main');
+await manager.startAll();   // reconnects, backoff and keepalive are handled for you
+```
 
 wacable is a WhatsApp Web (multi-device) client for Node.js, written in
 TypeScript. It speaks the protocol itself, and wraps it in everything that
@@ -12,10 +36,6 @@ bus that measures every node on the wire.
 It is a complete client on its own: the protocol engine and the Signal
 end-to-end encryption are wacable's own code (MIT). The only runtime
 dependencies are `ws` and `protobufjs`.
-
-> [!NOTE]
-> **Status: 0.2.0 in development, not on npm yet.** Install it from source
-> (see [Install](#install)). The API below is what the code does today.
 
 > [!WARNING]
 > wacable is **not affiliated with, authorized, maintained, sponsored or
@@ -100,16 +120,8 @@ after months of running many lines at once:
 
 ## Install
 
-wacable is not published to npm yet. Until 0.2.0 is, build it from source:
-
 ```bash
-git clone https://github.com/iKonra/wacable.git
-cd wacable
-npm install
-npm run build          # dist/: ESM + CommonJS + type declarations
-
-# then, in your project
-npm install ../wacable
+npm install wacable
 ```
 
 Optional peers, only if you use them:
@@ -120,7 +132,8 @@ npm install https-proxy-agent # http(s):// proxies
 npm install sharp             # image thumbnails (or jimp)
 ```
 
-Requires Node.js 20 or newer.
+Requires Node.js 20 or newer. To work on wacable itself, see
+[Development](#development).
 
 ## Quick start
 
@@ -522,6 +535,9 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 ## Development
 
 ```bash
+git clone https://github.com/iKonra/wacable.git
+cd wacable
+npm install
 npm run check      # typecheck + tests + build (what CI runs on Node 20, 22, 24)
 npm test           # unit and cross-implementation tests (vitest)
 npm run test:live  # live smoke test: real servers, throwaway identity, expects a QR
@@ -540,7 +556,7 @@ dependencies only; none of them ships in the package.
 | F2 — own Signal implementation (MIT) | done |
 | F3 — core rewrite with benchmarks (binary codec, Noise, socket), slimmer protobuf schema | planned |
 | F4 — the tooling: Playwright-style automation API and trace exporters (done); a WhatsApp **simulator** to test bots in CI without a phone, session record/replay, a live inspector (next) | in progress |
-| F5 — 0.2.0 on npm, pluggable session storage, persistent outbound queue | planned |
+| F5 — 0.2.0 on npm (done), pluggable session storage, persistent outbound queue | in progress |
 
 Details in [docs/ROADMAP.md](docs/ROADMAP.md).
 

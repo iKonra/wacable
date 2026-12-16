@@ -76,6 +76,6 @@ Rust → WASM is an option only for hot paths a benchmark proves worth it.
 
 ## F5 — Release
 
-- Version `0.2.0` on npm (no longer blocked: everything shipped is MIT).
+- Version `0.2.0` on npm — done.
 - Pluggable storage (`AuthStore` for file / SQLite / Redis), a persistent
   outbound queue honouring `retryInMs`.

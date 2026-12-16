@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.0 — in progress
+## 0.2.0 — 2026-12-16
+
+First release on npm.
 
 wacable becomes its own WhatsApp Web client. `npm install wacable` is all it
 takes: no external protocol library to install first.
