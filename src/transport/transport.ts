@@ -83,6 +83,15 @@ export interface ConnectOptions {
 export type ConnStatus = 'connecting' | 'open' | 'closed';
 export type PresenceType = 'composing' | 'recording' | 'paused' | 'available' | 'unavailable';
 
+/** Delivery receipt for a message this account sent. */
+export interface Receipt {
+  id: string;
+  remoteJid?: string | null;
+  /** in groups: the member who received / read it */
+  participant?: string | null;
+  status: 'delivered' | 'read' | 'played';
+}
+
 /**
  * A live connection. Events:
  *   'qr' (qr: string)                       pairing QR
@@ -91,6 +100,7 @@ export type PresenceType = 'composing' | 'recording' | 'paused' | 'available' | 
  *   'creds' ()                              credentials changed: persist them
  *   'messages' (MessagesUpsert)
  *   'ack' ({ id: string, error?: string })  server ack of an outgoing message
+ *   'receipt' (Receipt)                    an outgoing message was delivered / read / played
  *   'offline:preview' | 'offline:activity' | 'offline:complete'
  */
 export interface Connection extends EventEmitter {

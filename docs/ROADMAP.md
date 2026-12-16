@@ -54,8 +54,8 @@ Rust → WASM is an option only for hot paths a benchmark proves worth it.
 
 ## F4 — Why you would pick wacable
 
-1. **`wacable/trace`** (started in F1): exporters for NDJSON, OpenTelemetry
-   and Prometheus; per-line dashboards.
+1. **Trace exporters** — done: `toPrometheus()` (text exposition),
+   `recordNdjson()` / `readNdjson()`. Next: OpenTelemetry, per-line labels.
 2. **`wacable/sim` — WhatsApp simulator**: a local server speaking the same
    protocol, so bots are tested in CI without a phone:
    ```js
@@ -66,9 +66,11 @@ Rust → WASM is an option only for hot paths a benchmark proves worth it.
    ```
 3. **Record and replay**: record a real session from the trace and replay it
    in the simulator as a regression test.
-4. **Playwright-style automation**: `line.chat(n).send()`,
-   `chat.waitForMessage(pred, { timeout })`, `msg.waitForAck('read')`,
-   locators over messages and groups.
+4. **Playwright-style automation** — done: `line.chat(n).send()` returning a
+   `SentMessage` with `waitForAck('read')`, `chat.ask()`, `waitForMessage()`,
+   `waitForState()`, timeouts and `AbortSignal`; the transport now reports
+   delivery / read / played receipts. Next: locators over messages and
+   groups, test matchers (`expect(chat).toReceive(...)`).
 5. **Inspector**: a local web UI on top of the trace bus (lines, queues,
    nodes, Signal session state).
 

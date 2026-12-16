@@ -34,6 +34,17 @@ takes: no external protocol library to install first.
 - Fixed: `Curve.verify` ignored the verification result and always returned
   true, so the server's Noise certificate chain was never checked. It is now.
 - Removed: `installQuietLibsignal` (nothing prints session state anymore).
+- **Automation API** (Playwright-style): `line.chat(jid)` → `Chat` with
+  `send()` (returns a `SentMessage` with `waitForAck('server_ack' | 'delivered'
+  | 'read' | 'played')`), `ask()`, `waitForMessage()`; `line.waitForMessage()`,
+  `line.waitForState()`; `TimeoutError`, `AckError`, `textOf()`. Timeouts and
+  `AbortSignal` everywhere; waiters clean up their listeners.
+- Transport contract: new `receipt` event (delivered / read / played, per
+  group member); `Line` and `LineManager` emit `ack` and `receipt`.
+- **Trace exporters**: `toPrometheus()` and NDJSON recording
+  (`recordNdjson()`, `readNdjson()`).
+- Smaller package: source maps are no longer published (8.9 MB unpacked,
+  down from 29 MB).
 - Runtime dependencies: `ws` and `protobufjs` only (`@noble/curves`, MIT, is
   bundled).
 

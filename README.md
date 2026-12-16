@@ -44,6 +44,7 @@ dependencies are `ws` and `protobufjs`.
   - [Identity and version](#identity-and-version)
   - [Proxies](#proxies)
   - [Connection log](#connection-log)
+  - [Automation: chat, waitForMessage, waitForAck](#automation-chat-waitformessage-waitforack)
   - [Observability: TraceBus](#observability-tracebus)
   - [Signal sessions](#signal-sessions)
 - [Writing a transport](#writing-a-transport)
@@ -82,7 +83,8 @@ after months of running many lines at once:
 - **Own protocol engine** — Noise handshake, binary node codec, multi-device messaging, app-state sync. Ships inside the package.
 - **Own Signal implementation** — X3DH, Double Ratchet and group sender keys in TypeScript (MIT), wire- and storage-compatible with existing sessions: no re-pairing.
 - **`Line` / `LineManager`** — lifecycle state machine for one or many linked devices, staggered boot, orderly shutdown.
-- **`TraceBus`** — protocol-level observability with derived spans and latency percentiles, zero cost when unused.
+- **Playwright-style automation** — `line.chat(n).send()`, `chat.ask()`, `waitForMessage()`, `sent.waitForAck('read')`, `waitForState()`, with timeouts and `AbortSignal`.
+- **`TraceBus`** — protocol-level observability with derived spans and latency percentiles, zero cost when unused; Prometheus and NDJSON exporters.
 - **`useFileAuthState`** — crash-safe session storage (standard multi-file folder layout, existing folders load as is).
 - **Connection health** — tolerant keepalive, deaf-socket detection, offline-batch draining, close classification.
 - **`InboundJournal`** — write-ahead log for incoming messages with multi-part completion and replay.
@@ -370,6 +372,39 @@ log.summarize({ from: Date.now() - 7 * 864e5 });
 `massDrops` groups closes of several lines within 10 s: that is your proxy or
 your server, not the lines.
 
+### Automation: chat, waitForMessage, waitForAck
+
+Drive a line the way you drive a browser in Playwright: do something, then
+wait for what you expect, with a timeout.
+
+```js
+const chat = line.chat('5491100000000');
+
+const sent = await chat.send('hola');           // a handle, not just the raw message
+await sent.waitForAck('read', { timeout: 60_000 }); // server_ack → delivered → read → played
+
+const reply = await chat.ask('¿Horario?', /lunes a viernes/i, { timeout: 15_000 });
+console.log(textOf(reply));
+
+await line.waitForMessage((m) => textOf(m)?.startsWith('/start'));  // any chat
+await line.waitForState('open', { timeout: 30_000 });
+```
+
+| Call | Resolves with | Rejects with |
+|---|---|---|
+| `chat.send(content)` | `SentMessage` (`id`, `key`, `stage`, `waitForAck()`) | the send error (`LINE_OFFLINE`, SendGuard, naturalness) |
+| `sent.waitForAck(stage)` | the stage reached, `stage` or later | `AckError` if the server rejected it (`serverError: '463'`…), `TimeoutError` |
+| `chat.waitForMessage(match)` / `line.waitForMessage(match, { chat })` | the next live incoming message that matches | `TimeoutError` |
+| `chat.ask(content, match)` | the reply; it listens before sending, and the timeout starts once the message is out | send error, `TimeoutError` |
+| `line.waitForState(state \| states)` | the state | `TimeoutError` |
+
+A matcher is a string (the text contains it), a `RegExp`, or a predicate
+`(msg) => boolean`. `textOf(msg)` gets the text of any message: plain text,
+captions, button and list replies, inside ephemeral or view-once wrappers.
+Every wait takes `{ timeout, signal }` (default timeout 30 s) and removes its
+listeners when it settles. Lines and the `LineManager` also emit `ack` and
+`receipt` events if you prefer to listen yourself.
+
 ### Observability: TraceBus
 
 Attach one `TraceBus` to a line or to the whole `LineManager` and every
@@ -400,6 +435,22 @@ trace.snapshot();
 
 Nothing is computed unless a bus is attached, and a listener that throws can
 never break a connection.
+
+**Exporters.** Serve the snapshot to Prometheus, or record the whole timeline
+to NDJSON:
+
+```js
+import http from 'node:http';
+import { toPrometheus, recordNdjson, readNdjson } from 'wacable';
+
+http.createServer((req, res) => res.end(toPrometheus(trace, { labels: { instance: 'bot-1' } }))).listen(9464);
+// wacable_frames_total, wacable_iq_latency_ms{xmlns,quantile}, wacable_messages_total{stage},
+// wacable_message_ack_latency_ms, wacable_message_delivery_latency_ms, …
+
+const rec = recordNdjson(trace, { file: './data/trace/session.ndjson', frames: false }); // spans only
+await rec.stop();
+readNdjson('./data/trace/session.ndjson'); // events back, binary content as Buffers
+```
 
 ### Signal sessions
 
@@ -446,6 +497,9 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 | `createNativeTransport`, `defaultTransport` | function | wacable's own protocol engine (the default transport) |
 | `assertTransport`, `toJid` | function | transport contract check, phone → JID |
 | `TraceBus` | class | protocol tracing, spans and latency snapshots |
+| `toPrometheus`, `recordNdjson`, `readNdjson`, `eventToJson` | function | trace exporters |
+| `Chat`, `SentMessage`, `textOf` | class / fn | automation: `line.chat()`, delivery tracking, message text |
+| `TimeoutError`, `AckError`, `AckTracker` | class | automation errors and the per-line delivery tracker |
 | `WacableError` | class | protocol errors with `output.statusCode` and the server node in `data` |
 | `createLogger` | function | dependency-free JSON logger (pino-compatible shape) |
 | `Line` | class | one linked device with lifecycle and guarded `send()` |
@@ -484,8 +538,8 @@ dependencies only; none of them ships in the package.
 | F0 — TypeScript base, ESM + CommonJS builds | done |
 | F1 — own engine, native transport, `TraceBus` | done |
 | F2 — own Signal implementation (MIT) | done |
-| F3 — core rewrite with benchmarks (binary codec, Noise, socket), slimmer protobuf schema | next |
-| F4 — the tooling: exporters for traces, a WhatsApp **simulator** to test bots in CI without a phone, session record/replay, a Playwright-style automation API, a live inspector | planned |
+| F3 — core rewrite with benchmarks (binary codec, Noise, socket), slimmer protobuf schema | planned |
+| F4 — the tooling: Playwright-style automation API and trace exporters (done); a WhatsApp **simulator** to test bots in CI without a phone, session record/replay, a live inspector (next) | in progress |
 | F5 — 0.2.0 on npm, pluggable session storage, persistent outbound queue | planned |
 
 Details in [docs/ROADMAP.md](docs/ROADMAP.md).

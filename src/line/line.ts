@@ -35,7 +35,8 @@ import { NaturalnessError, type NaturalnessChecker } from '../send/naturalness';
 import type { SendGuard, SendCheckContext } from '../send/send-guard';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
-import { assertTransport, toJid, type Connection, type MessageKey, type MessagesUpsert, type Transport, type WaMessage } from '../transport/transport';
+import { assertTransport, toJid, type Connection, type MessageKey, type MessagesUpsert, type Receipt, type Transport, type WaMessage } from '../transport/transport';
+import { AckTracker, Chat, matches, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
 import { createNativeTransport } from '../transport/native';
@@ -123,6 +124,10 @@ export interface LineEvents {
   logged_out: [info: { cause: LogoutCause; verified: boolean }];
   banned: [info: CloseInfo];
   warn: [info: { code: string; [k: string]: unknown }];
+  /** server ack of a message this line sent (error = rejected) */
+  ack: [info: { id: string; error?: string }];
+  /** delivered / read / played receipt of a message this line sent */
+  receipt: [receipt: Receipt];
 }
 
 type LineError = Error & { code?: string };
@@ -143,6 +148,8 @@ export class Line extends EventEmitter<LineEvents> {
   clearAuthOnLogout: boolean;
   replayMinAgeMs: number;
   state: LineState = 'idle';
+  /** delivery progress of what this line sent (bounded) */
+  readonly acks = new AckTracker();
   me: LineInfo['me'] = null;
   connectedAt = 0;
   closedAt = 0;
@@ -277,10 +284,17 @@ export class Line extends EventEmitter<LineEvents> {
     conn.on('messages', live((up: MessagesUpsert) => this._onMessages(up)));
     conn.on('ack', live(({ id, error }: { id: string; error?: string }) => {
       if (this._ack) this._ack.acked(id);
+      if (id) this.acks.note(id, error ? null : 'server_ack', error);
       if (error) {
         if (this.sendGuard) this.sendGuard.noteServerRejection(this.id, error);
         this.emit('rejected', { id, code: error });
       }
+      this.emit('ack', error ? { id, error } : { id });
+    }));
+    conn.on('receipt', live((receipt: Receipt) => {
+      if (!receipt || !receipt.id) return;
+      this.acks.note(receipt.id, receipt.status);
+      this.emit('receipt', receipt);
     }));
     conn.on('offline:preview', live(() => this._drain && this._drain.preview()));
     conn.on('offline:activity', live(() => this._drain && this._drain.activity()));
@@ -485,6 +499,52 @@ export class Line extends EventEmitter<LineEvents> {
 
   /** Marks messages as read. */
   read(keys: MessageKey[]): Promise<void> { return this._conn ? this._conn.read(keys) : Promise.resolve(); }
+
+  // ---- automation (Playwright-style) ----------------------------------
+
+  /** One conversation: `send()` returns a handle with `waitForAck()`; `waitForMessage()`, `ask()`. */
+  chat(chat: string): Chat {
+    return new Chat(this, toJid(chat));
+  }
+
+  /**
+   * Next incoming live message that matches: text contains a string, matches
+   * a RegExp, or satisfies a predicate. `chat` narrows it to one conversation.
+   */
+  waitForMessage(matcher?: MessageMatcher, { chat, ...opts }: WaitOptions & { chat?: string } = {}): Promise<WaMessage> {
+    const jid = chat ? toJid(chat) : undefined;
+    let found: WaMessage | undefined;
+    return waitFor<WaMessage>(
+      () => found,
+      (recheck) => {
+        const listener = (msg: WaMessage, ctx: MessageContext) => {
+          if (found || ctx.replay) return;
+          if (jid && msg.key.remoteJid !== jid && msg.key.remoteJidAlt !== jid) return;
+          if (!matches(msg, matcher)) return;
+          found = msg;
+          recheck();
+        };
+        this.on('message', listener);
+        return () => this.off('message', listener);
+      },
+      opts,
+      `a message${jid ? ` in ${jid}` : ''}${matcher !== undefined ? ` matching ${String(matcher)}` : ''}`,
+    );
+  }
+
+  /** Resolves when the line reaches one of `states` (immediately if it is already there). */
+  waitForState(states: LineState | LineState[], opts: WaitOptions = {}): Promise<LineState> {
+    const wanted = Array.isArray(states) ? states : [states];
+    return waitFor<LineState>(
+      () => (wanted.includes(this.state) ? this.state : undefined),
+      (recheck) => {
+        this.on('state', recheck);
+        return () => this.off('state', recheck);
+      },
+      opts,
+      `state ${wanted.join(' | ')}`,
+    );
+  }
 
   /** Pairing by code instead of QR. Call after start(), before the QR is scanned. */
   async requestPairingCode(phone: string | null = this.phone): Promise<string> {

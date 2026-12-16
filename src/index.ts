@@ -9,6 +9,7 @@ import * as fingerprint from './identity/fingerprint';
 // lines
 export * from './line/line';
 export * from './line/line-manager';
+export { Chat, SentMessage, AckTracker, TimeoutError, AckError, textOf, type AckStage, type MessageMatcher, type WaitOptions } from './line/automation';
 
 // building blocks
 export * from './auth/file-auth-state';
@@ -23,6 +24,7 @@ export * from './net/proxy-agent';
 export * from './transport/transport';
 export { createNativeTransport, type NativeTransportOptions } from './transport/native';
 export * from './trace/bus';
+export * from './trace/exporters';
 export { WacableError, type WacableErrorOptions } from './util/errors';
 export { createLogger, type LogLevel } from './util/logger';
 export type { Logger, LogFn } from './util/logger';

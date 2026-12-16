@@ -16,7 +16,10 @@ import { EventEmitter } from 'node:events';
 import makeWASocket, { DEFAULT_CONNECTION_CONFIG, initAuthCreds, makeCacheableSignalKeyStore, proto } from '../engine/index.js';
 import { languageForCountry } from '../identity/fingerprint';
 import { noopLogger } from '../util/logger';
-import type { Connection, ConnStatus, Transport, WaVersion } from './transport';
+import type { Connection, ConnStatus, Receipt, Transport, WaVersion } from './transport';
+
+/** proto.WebMessageInfo.Status: DELIVERY_ACK = 3, READ = 4, PLAYED = 5 */
+const RECEIPT_STATUS: Record<number, Receipt['status']> = { 3: 'delivered', 4: 'read', 5: 'played' };
 
 const OFFLINE_NODE_EVENTS = ['CB:message', 'CB:receipt', 'CB:notification', 'CB:call'] as const;
 
@@ -99,6 +102,22 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         }
       });
       sock.ev.on('messages.upsert', (up) => conn.emit('messages', up));
+      // Delivery / read / played receipts for what we sent: 1:1 chats arrive as
+      // status updates, groups as per-member receipts.
+      sock.ev.on('messages.update', (updates: any[]) => {
+        for (const u of updates || []) {
+          const status = RECEIPT_STATUS[u?.update?.status as number];
+          if (status && u.key?.fromMe && u.key.id) conn.emit('receipt', { id: u.key.id, remoteJid: u.key.remoteJid, status } satisfies Receipt);
+        }
+      });
+      sock.ev.on('message-receipt.update', (items: any[]) => {
+        for (const item of items || []) {
+          const r = item?.receipt || {};
+          if (!item?.key?.fromMe || !item.key.id) continue;
+          const status: Receipt['status'] = r.playedTimestamp ? 'played' : r.readTimestamp ? 'read' : 'delivered';
+          conn.emit('receipt', { id: item.key.id, remoteJid: item.key.remoteJid, participant: r.userJid, status } satisfies Receipt);
+        }
+      });
 
       const ws = sock.ws as unknown as EventEmitter;
       ws.on('CB:ack,class:message', (node: BinaryNodeLike) => {
