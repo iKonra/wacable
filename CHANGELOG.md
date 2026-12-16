@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+### Inbound journal
+
+- **Fixed — overlapping deploys lost messages**: two processes sharing the
+  journal folder wrote one file, and the compaction of one deleted the
+  other's entries. Each process now owns `journal-<instance>.ndjson`; files
+  of dead processes are adopted (atomic claim, merged, then removed) at boot
+  or, while running, once they go `staleMs` (default 60 s) without being
+  refreshed. `LineManager` replays adopted entries on open lines; a
+  `journal.ndjson` from 0.2.0 is adopted the same way.
+- **Fixed — endless replays**: entries left unfinished inside a running
+  process were replayed on every reconnect without being counted. Every
+  replay now counts towards `maxTries`; `noteTry()` returns `false` and drops
+  the entry when it is exhausted.
+- **Faster**: the file stays open (no open/close per message); only the
+  `in` record is written synchronously, acknowledgements are batched to the
+  next tick, and compaction writes the new file off the event loop.
+- New: `close()` (used by `LineManager.stopAll()`), `flush()`,
+  `compactInBackground()`, and the options `staleMs`, `durable` (fsync per
+  message and after renames) and `onAdopt`.
+
+### Binary codec
+
+- **Fixed**: a numeric attribute (`attrs: { count: 5 }`) produced a corrupt
+  frame: it was counted in the node header but never written. Numbers and
+  bigints are now sent as decimal strings; other non-string values are left
+  out consistently.
+- **Fixed**: a 4-byte length with the top bit set was read as a negative
+  number and moved the decoder backwards through the buffer. It is now end of
+  stream. Nesting deeper than 256 levels is refused instead of exhausting the
+  stack.
+- Tests: hand-checked vectors, 14 pinned stanzas
+  (`test/fixtures/wabinary-vectors.json`, the reference for the F3 rewrite),
+  2 000 generated round trips and 20 000 mutated frames.
+
+### Signal
+
+- A corrupt session record is logged (`warn`) before a new session is
+  negotiated, instead of being discarded silently. A failing read of the key
+  store now propagates instead of looking like "no session", which would have
+  overwritten a valid session.
+
+### Project
+
+- `SECURITY.md`: how to report a vulnerability privately, and what is in
+  scope.
+
 ## 0.2.0 — 2026-12-16
 
 First release on npm.

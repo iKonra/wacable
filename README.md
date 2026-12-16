@@ -302,11 +302,21 @@ manager.on('message', async (line, msg, { done, replay }) => {
 });
 ```
 
-Messages are appended to `journal.ndjson` **synchronously, before** your
-handler runs. Whatever is not done when the process dies is replayed (with
-`replay: true`) the next time the line opens. A message that crashes the
-process repeatedly is dropped after `maxTries` (default 3). Entries expire
-after 24 h. The file compacts itself.
+Messages are written to disk **synchronously, before** your handler runs.
+Whatever is not done when the process dies is replayed (with `replay: true`)
+the next time the line opens. Every replay counts: a message replayed
+`maxTries` times (default 3) without finishing is dropped, so one that crashes
+the process cannot crash it forever. Entries expire after 24 h. Delivery is
+at-least-once: make handlers idempotent (a message can arrive again).
+
+Each process writes its own `journal-<instance>.ndjson`, so two processes
+sharing the folder (an overlapping deploy) never touch each other's entries.
+When a process dies, the next one to look adopts its file: at boot, or while
+running once the file has not been refreshed for `staleMs` (default 60 s);
+`LineManager` replays adopted entries on lines that are already open.
+`manager.stopAll()` closes the journal and hands what is left to the next
+process at once. Compaction runs in the background; `durable: true` adds an
+fsync per message, so entries also survive a power cut.
 
 ### Sending: SendGuard and NaturalnessChecker
 

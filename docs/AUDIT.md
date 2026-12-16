@@ -237,11 +237,14 @@ mecanismos para evadir detección). Mi recomendación como asesor, con sus lími
 
 **P1 — importante**
 - [x] Acotar sesiones Signal (B3); [x] `stop()`/`start()` (B4).
-- [ ] Journal: lock de proceso (archivo `.lock` con PID) o un archivo por proceso;
-      escritura asíncrona en lote; contar reintentos de entradas vivas.
-- [ ] Registrar sesiones corruptas en lugar de descartarlas en silencio.
-- [ ] Tests del codec binario y de Noise con vectores; `@ts-check` en `src/engine`.
-- [ ] `SECURITY.md`.
+- [x] Journal: un archivo por proceso con adopción de huérfanos; escritura con
+      descriptor abierto y confirmaciones en lote; compactación en segundo plano;
+      contar reintentos de entradas vivas.
+- [x] Registrar sesiones corruptas en lugar de descartarlas en silencio.
+- [x] Tests del codec binario con vectores fijos, round-trip y fuzzing (encontró
+      y corrigió dos bugs: atributos numéricos y longitudes de 32 bits negativas).
+- [ ] Vectores de Noise capturados; `@ts-check` en `src/engine`.
+- [x] `SECURITY.md`.
 
 **P2 — mejora significativa**
 - [ ] Jerarquía de errores tipados; `AbortSignal` en `send()` y `stop()`.
@@ -251,7 +254,7 @@ mecanismos para evadir detección). Mi recomendación como asesor, con sus lími
 
 **P3 — optimización futura**
 - [ ] Subconjunto mínimo de `WAProto` generado en build.
-- [ ] `fsync` opcional (modo durable) para journal y claves.
+- [ ] `fsync` opcional (modo durable) para journal ([x] hecho: `durable: true`) y claves.
 - [ ] Deduplicar fetch concurrente en `VersionStore`.
 
 ---

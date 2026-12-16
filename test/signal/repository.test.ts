@@ -91,3 +91,37 @@ test('Curve.verify reports bad signatures (it used to always say true)', () => {
   expect(Curve.verify(kp.public, msg, sig)).toBe(true);
   expect(Curve.verify(kp.public, Buffer.from('other'), sig)).toBe(false);
 });
+
+test('a corrupt session record is logged and treated as no session', async () => {
+  const alice = device('5491100000001');
+  const bob = device('5491100000002');
+  const warnings: unknown[][] = [];
+  const watched: any = { ...logger, warn: (...args: unknown[]) => warnings.push(args), child: () => watched };
+  const repo = makeSignalRepository({ creds: alice.creds, keys: alice.keys }, watched);
+  await repo.injectE2ESession({ jid: bob.jid, session: bob.bundle() });
+  expect((await repo.validateSession(bob.jid)).exists).toBe(true);
+
+  // a record cut short: the entry lost its ratchet state
+  for (const record of Object.values(alice.keys.data.session!) as any[]) {
+    for (const entry of Object.values(record._sessions) as any[]) delete entry.currentRatchet;
+  }
+
+  expect(await repo.validateSession(bob.jid)).toEqual({ exists: false, reason: 'no session' });
+  const corrupt = warnings.filter((args) => /corrupt Signal session/.test(String(args[1])));
+  expect(corrupt).toHaveLength(1);
+  expect((corrupt[0]![0] as any).err).toBeInstanceOf(Error);
+});
+
+test('a failing session read propagates instead of looking like "no session"', async () => {
+  const alice = device('5491100000001');
+  const bob = device('5491100000002');
+  await alice.repo.injectE2ESession({ jid: bob.jid, session: bob.bundle() });
+  const get = alice.keys.get;
+  alice.keys.get = async (type: string, ids: string[]) => {
+    if (type === 'session') throw new Error('EIO: disk read failed');
+    return get(type, ids);
+  };
+  await expect(alice.repo.getSessionInfo(bob.jid)).rejects.toThrow('EIO');
+  expect(alice.keys.data.session).toBeDefined();
+  expect(Object.keys(alice.keys.data.session!)).toHaveLength(1);
+});

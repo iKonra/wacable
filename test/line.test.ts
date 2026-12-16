@@ -79,6 +79,7 @@ test('journal entries are replayed on the next open', async () => {
   const { line, conn } = await openLine({ journal: j1, replayMinAgeMs: 0 });
   conn.emit('messages', { type: 'notify', messages: [{ key: { id: 'J1', remoteJid: 'x@s.whatsapp.net' }, message: { conversation: 'keep me' } }] });
   await line.stop();
+  j1.close(); // process ends with the message unfinished
 
   const j2 = new InboundJournal({ dir });
   j2.start();

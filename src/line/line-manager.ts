@@ -73,6 +73,10 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
       : new VersionStore({ file: path.join(authRoot, '.wa-version.json'), bundled: this.transport.bundledVersion });
     this.connLog = connLog;
     this.journal = journal;
+    if (journal && !journal.onAdopt) {
+      // entries taken over from a dead process are replayed on lines already open
+      journal.onAdopt = (lineIds) => { for (const id of lineIds) this.lines.get(id)?.replayJournal(); };
+    }
     this.sendGuard = sendGuard;
     this.naturalness = naturalness;
     this.trace = trace;
@@ -148,7 +152,7 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
   async stopAll(): Promise<void> {
     await Promise.all([...this.lines.values()].map((l) => l.stop()));
     if (this.connLog) this.connLog.stop();
-    if (this.journal) this.journal.compact();
+    if (this.journal) this.journal.close();
   }
 
   info(): LineInfo[] { return [...this.lines.values()].map((l) => l.info()); }

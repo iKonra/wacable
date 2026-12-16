@@ -69,7 +69,7 @@
 | `<authRoot>/<lineId>/<type>-<id>.json` | `useFileAuthState` | Signal keys |
 | `<authRoot>/<lineId>/wacable.json` | `Line` | `linkedAt`, phone |
 | `<authRoot>/.wa-version.json` | `VersionStore` | WhatsApp Web version |
-| `<journal dir>/journal.ndjson` | `InboundJournal` | pending incoming messages |
+| `<journal dir>/journal-<instance>.ndjson` | `InboundJournal` | pending incoming messages, one file per process |
 | `<log dir>/YYYY-MM-DD.ndjson` | `ConnectionLog` | connection events |
 
 All of it is sensitive. Never commit it.

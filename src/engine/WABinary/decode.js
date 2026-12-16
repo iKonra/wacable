@@ -13,10 +13,15 @@ export const decompressingIfRequired = async (buffer) => {
     }
     return buffer;
 };
-export const decodeDecompressedBinaryNode = (buffer, opts, indexRef = { index: 0 }) => {
+/** Real nodes are a few levels deep; this only stops a hostile frame from exhausting the stack. */
+const MAX_DEPTH = 256;
+export const decodeDecompressedBinaryNode = (buffer, opts, indexRef = { index: 0 }, depth = 0) => {
     const { DOUBLE_BYTE_TOKENS, SINGLE_BYTE_TOKENS, TAGS } = opts;
+    if (depth > MAX_DEPTH) {
+        throw new Error('node nesting too deep');
+    }
     const checkEOS = (length) => {
-        if (indexRef.index + length > buffer.length) {
+        if (!Number.isInteger(length) || length < 0 || indexRef.index + length > buffer.length) {
             throw new Error('end of stream');
         }
     };
@@ -40,10 +45,11 @@ export const decodeDecompressedBinaryNode = (buffer, opts, indexRef = { index: 0
     };
     const readInt = (n, littleEndian = false) => {
         checkEOS(n);
+        // arithmetic, not bit ops: a 4-byte length with the top bit set must stay positive
         let val = 0;
         for (let i = 0; i < n; i++) {
             const shift = littleEndian ? i : n - 1 - i;
-            val |= next() << (shift * 8);
+            val += next() * 2 ** (shift * 8);
         }
         return val;
     };
@@ -193,7 +199,7 @@ export const decodeDecompressedBinaryNode = (buffer, opts, indexRef = { index: 0
         const items = [];
         const size = readListSize(tag);
         for (let i = 0; i < size; i++) {
-            items.push(decodeDecompressedBinaryNode(buffer, opts, indexRef));
+            items.push(decodeDecompressedBinaryNode(buffer, opts, indexRef, depth + 1));
         }
         return items;
     };

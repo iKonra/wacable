@@ -186,14 +186,23 @@ const encodeBinaryNodeInner = ({ tag, attrs, content }, opts, buffer) => {
     if (!tag) {
         throw new Error('Invalid node: tag cannot be undefined');
     }
-    const validAttributes = Object.keys(attrs || {}).filter(k => typeof attrs[k] !== 'undefined' && attrs[k] !== null);
+    // The list size must count exactly the attributes written: numbers are sent
+    // as their decimal string, any other non-string value is left out.
+    const validAttributes = [];
+    for (const key of Object.keys(attrs || {})) {
+        const value = attrs[key];
+        if (typeof value === 'string') {
+            validAttributes.push([key, value]);
+        }
+        else if ((typeof value === 'number' && Number.isFinite(value)) || typeof value === 'bigint') {
+            validAttributes.push([key, String(value)]);
+        }
+    }
     writeListStart(2 * validAttributes.length + 1 + (typeof content !== 'undefined' ? 1 : 0));
     writeString(tag);
-    for (const key of validAttributes) {
-        if (typeof attrs[key] === 'string') {
-            writeString(key);
-            writeString(attrs[key]);
-        }
+    for (const [key, value] of validAttributes) {
+        writeString(key);
+        writeString(value);
     }
     if (typeof content === 'string') {
         writeString(content);

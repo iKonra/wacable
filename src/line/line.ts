@@ -444,11 +444,17 @@ export class Line extends EventEmitter<LineEvents> {
     }
   }
 
+  /** Re-emits unfinished journal entries of this line (no-op unless open). */
+  replayJournal(): void {
+    if (this.state === 'open') this._replayJournal();
+  }
+
   private _replayJournal(): void {
     const journal = this.journal;
     if (!journal) return;
     for (const entry of journal.pendingFor(this.id, { minAgeMs: this.replayMinAgeMs })) {
-      if (entry.fromDisk) journal.noteTry(entry);
+      // every replay counts, so a message that never finishes is not re-emitted forever
+      if (!journal.noteTry(entry)) continue;
       const msg = journal.toMessage(entry);
       if (!msg) { journal.discard(entry); continue; }
       this.emit('message', msg, { replay: true, done: (part) => journal.done(this.id, entry.key.id, part) });

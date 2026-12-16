@@ -31,7 +31,7 @@ function extractIdentityFromPkmsg(ciphertext) {
 }
 export function makeSignalRepository(auth, logger, pnToLIDFunc) {
     const lidMapping = new LIDMappingStore(auth.keys, logger, pnToLIDFunc);
-    const storage = signalStorage(auth, lidMapping);
+    const storage = signalStorage(auth, lidMapping, logger);
     const parsedKeys = auth.keys;
     const migratedSessionCache = new LRUCache({
         ttl: 3 * 24 * 60 * 60 * 1000, // 7 days
@@ -321,7 +321,7 @@ const jidToSignalProtocolAddress = (jid) => {
 const jidToSignalSenderKeyName = (group, user) => {
     return new SenderKeyName(group, jidToSignalProtocolAddress(user));
 };
-function signalStorage({ creds, keys }, lidMapping) {
+function signalStorage({ creds, keys }, lidMapping, logger) {
     // Shared function to resolve PN signal address to LID if mapping exists
     const resolveLIDSignalAddress = async (id) => {
         if (id.includes('.')) {
@@ -341,17 +341,21 @@ function signalStorage({ creds, keys }, lidMapping) {
     };
     return {
         loadSession: async (id) => {
-            try {
-                const wireJid = await resolveLIDSignalAddress(id);
-                const { [wireJid]: sess } = await keys.get('session', [wireJid]);
-                if (sess) {
-                    return signal.SessionRecord.deserialize(sess);
-                }
-            }
-            catch (e) {
+            // A read failure propagates: treating it as "no session" would
+            // re-negotiate and overwrite a session that is still valid on disk.
+            const wireJid = await resolveLIDSignalAddress(id);
+            const { [wireJid]: sess } = await keys.get('session', [wireJid]);
+            if (!sess) {
                 return null;
             }
-            return null;
+            try {
+                return signal.SessionRecord.deserialize(sess);
+            }
+            catch (err) {
+                // Corrupt record: start over, but leave a trace of it.
+                logger?.warn({ err, jid: wireJid }, 'corrupt Signal session record discarded; a new session will be negotiated');
+                return null;
+            }
         },
         storeSession: async (id, session) => {
             const wireJid = await resolveLIDSignalAddress(id);
