@@ -1,5 +1,5 @@
 import { proto } from '../WAProto/index.js';
-import { makeLibSignalRepository } from '../Signal/libsignal.js';
+import { makeSignalRepository } from '../Signal/repository.js';
 import { Browsers } from '../Utils/browser-utils.js';
 import logger from '../Utils/logger.js';
 const version = [2, 3000, 1056491763];
@@ -79,7 +79,7 @@ export const DEFAULT_CONNECTION_CONFIG = {
     countryCode: 'US',
     getMessage: async () => undefined,
     cachedGroupMetadata: async () => undefined,
-    makeSignalRepository: makeLibSignalRepository
+    makeSignalRepository
 };
 export const MEDIA_PATH_MAP = {
     image: '/mms/image',

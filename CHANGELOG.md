@@ -21,8 +21,21 @@ takes: no external protocol library to install first.
 - Fixed: `src/auth` was excluded from git by the `auth/` ignore rule.
 - Removed: the Baileys adapter (`wacable/baileys`) and the Baileys peer
   dependency.
-- Temporary: 1:1 Signal sessions still use `libsignal` (GPL-3.0) until the own
-  MIT implementation lands; no npm release until then.
+- **Own Signal implementation** (`src/signal`, MIT): X25519 / XEdDSA, X3DH,
+  Double Ratchet and the wire messages, replacing the GPL-3.0 `libsignal`
+  package. Same session JSON and wire bytes: existing auth folders keep
+  working without re-pairing (cross-tested in both directions against the
+  previous library and against a Rust implementation). Exported as `signal`.
+- Hardened: the signed pre-key signature of every bundle is verified; a
+  failed decryption attempt never leaves a half-advanced ratchet behind; MACs
+  compare in constant time; session state never reaches the console; a
+  duplicate `msg` reports `Key used already or never filled` (no pointless
+  retry request).
+- Fixed: `Curve.verify` ignored the verification result and always returned
+  true, so the server's Noise certificate chain was never checked. It is now.
+- Removed: `installQuietLibsignal` (nothing prints session state anymore).
+- Runtime dependencies: `ws` and `protobufjs` only (`@noble/curves`, MIT, is
+  bundled).
 
 ## 0.1.0 — unreleased
 

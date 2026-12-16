@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'crypto';
-import * as curve from 'libsignal/src/curve.js';
+import * as curve from '../../signal/curve.js';
 import { KEY_BUNDLE_TYPE } from '../Defaults/index.js';
 export { md5, hkdf } from '../../crypto/primitives.js';
 // insure browser & node compatibility
@@ -22,8 +22,7 @@ export const Curve = {
     sign: (privateKey, buf) => curve.calculateSignature(privateKey, buf),
     verify: (pubKey, message, signature) => {
         try {
-            curve.verifySignature(generateSignalPubKey(pubKey), message, signature);
-            return true;
+            return curve.verifySignature(generateSignalPubKey(pubKey), message, signature);
         }
         catch (error) {
             return false;

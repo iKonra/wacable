@@ -7,9 +7,7 @@
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, ConnectionLog, TraceBus, installQuietLibsignal } from 'wacable';
-
-installQuietLibsignal();
+import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, ConnectionLog, TraceBus } from 'wacable';
 
 const data = path.join(path.dirname(fileURLToPath(import.meta.url)), '.data');
 const trace = new TraceBus();

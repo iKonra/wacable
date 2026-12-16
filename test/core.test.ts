@@ -8,7 +8,6 @@ import { TtlCache } from '../src/core/ttl-cache';
 import { MessageStore } from '../src/store/message-store';
 import { browserForPhone, countryForPhone, identityForPhone } from '../src/identity/fingerprint';
 import { proxyLabel } from '../src/net/proxy-agent';
-import { installQuietLibsignal } from '../src/util/quiet-libsignal';
 import { summarize, normalizeReason } from '../src/telemetry/conn-log';
 
 test('ack watch detects a deaf socket once', () => {
@@ -91,16 +90,6 @@ test('identity is stable and coherent', () => {
 test('proxy labels never leak credentials', () => {
   assert.equal(proxyLabel('socks5://user:secret@10.0.0.1:1080'), '10.0.0.1:1080');
   assert.equal(proxyLabel(null), 'direct');
-});
-
-test('quiet libsignal drops only session dumps', () => {
-  const seen = [];
-  const target = { log: (m) => seen.push(m), info() {}, warn() {}, debug() {} };
-  const undo = installQuietLibsignal({ target });
-  target.log('Closing session: SessionEntry { privKey }');
-  target.log('normal line');
-  undo();
-  assert.deepEqual(seen, ['normal line']);
 });
 
 test('conn-log summary finds mass drops', () => {

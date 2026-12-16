@@ -1,4 +1,4 @@
-import { deriveSecrets } from 'libsignal/src/crypto.js';
+import { deriveSecrets } from '../../../signal/crypto.js';
 export class SenderMessageKey {
     constructor(iteration, seed) {
         const derivative = deriveSecrets(seed, Buffer.alloc(32), Buffer.from('WhisperGroup'));

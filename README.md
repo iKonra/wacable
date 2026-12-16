@@ -69,11 +69,13 @@ after months of running many lines at once:
 | The process restarts while you are processing a message; WhatsApp will not deliver it again. | Write-ahead journal: messages are on disk before your code runs, and replayed after a restart. |
 | Fast replies, identical texts to many chats, cold messages → reports and bans. | SendGuard: replies only, human pacing, typing indicators, caps, broadcast detection, ramp-up for new links, back-off after server rejections. |
 | Every pairing announces locale `en`, country `US` and a random browser. | A coherent, stable identity per phone number. |
+| The server's Noise certificate and the signed pre-key of each contact's bundle are never actually checked; a failed decryption attempt can leave a half-advanced ratchet behind; session dumps with private keys end up in the console. | Both signatures are verified; every decryption attempt runs on a copy of the session; MACs compare in constant time; nothing is printed. |
 | Something is slow or broken and all you have are logs. | `TraceBus`: every node in and out, query round-trips, message ack / delivery / read latency, p50 / p95 / p99. |
 
 ## Features
 
 - **Own protocol engine** — Noise handshake, binary node codec, multi-device messaging, app-state sync. Ships inside the package.
+- **Own Signal implementation** — X3DH, Double Ratchet and group sender keys in TypeScript (MIT), wire- and storage-compatible with existing sessions: no re-pairing.
 - **`Line` / `LineManager`** — lifecycle state machine for one or many linked devices, staggered boot, orderly shutdown.
 - **`TraceBus`** — protocol-level observability with derived spans and latency percentiles, zero cost when unused.
 - **`useFileAuthState`** — crash-safe session storage (standard multi-file folder layout, existing folders load as is).
@@ -103,10 +105,8 @@ Requires Node.js 20 or newer.
 ## Quick start
 
 ```js
-import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, TraceBus, installQuietLibsignal } from 'wacable';
+import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, TraceBus } from 'wacable';
 // CommonJS works too: const { LineManager, … } = require('wacable');
-
-installQuietLibsignal(); // keep session keys out of your logs
 
 const manager = new LineManager({
   authRoot: './data/auth',                         // one folder per line
@@ -375,14 +375,13 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 | `identityForPhone` | function | browser, country, language |
 | `createProxyAgent`, `proxyLabel` | function | per-line proxy |
 | `MessageStore`, `TtlCache` | class | `getMessage` store, retry cache |
-| `installQuietLibsignal` | function | filter Signal session key dumps from the console (temporary, see roadmap) |
+| `signal.*` | modules | the Signal protocol layer (`SessionCipher`, `SessionBuilder`, `SessionRecord`, `curve`, …) |
 | `CloseReason` | enum | close classification |
 | `core.*` | modules | lower-level pieces (`close`, `backoff`, `keepalive`, `ackWatch`, `offlineDrain`, `version`, `fingerprint`) |
 
 ## Roadmap
 
-Next up: wacable's own MIT Signal implementation, a rewrite of the core
-protocol modules with benchmarks, a slimmer protobuf schema, and the tooling
+Next up: a rewrite of the core protocol modules with benchmarks, a slimmer protobuf schema, and the tooling
 that makes wacable worth choosing: a WhatsApp **simulator** for testing bots
 in CI without a phone, session record/replay, a Playwright-style automation
 API and a live inspector. See [docs/ROADMAP.md](docs/ROADMAP.md) and
@@ -397,10 +396,8 @@ keepalive and close handling come from [whatsmeow](https://github.com/tulir/what
 
 ## License
 
-[MIT](LICENSE). Until wacable's own Signal implementation lands, 1:1
-sessions use the `libsignal` npm package, which is **GPL-3.0**; it is a
-dependency, not bundled. No release is published to npm while that is the
-case.
+[MIT](LICENSE), including the Signal implementation. Third-party notices for
+the code wacable includes are in [NOTICE](NOTICE).
 
 ## Disclaimer
 

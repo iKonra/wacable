@@ -1,7 +1,5 @@
-// @ts-ignore
-import * as libsignal from 'libsignal';
-// @ts-ignore
-import { PreKeyWhisperMessage } from 'libsignal/src/protobufs.js';
+
+import * as signal from '../../signal/index.js';
 import { Cache as LRUCache } from '../../util/cache.js';
 import { generateSignalPubKey } from '../Utils/index.js';
 import { isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, jidDecode, transferDevice, WAJIDDomains } from '../WABinary/index.js';
@@ -21,7 +19,7 @@ function extractIdentityFromPkmsg(ciphertext) {
             return undefined;
         }
         // Parse protobuf (skip version byte)
-        const preKeyProto = PreKeyWhisperMessage.decode(ciphertext.slice(1));
+        const preKeyProto = signal.decodePreKeyWhisperMessage(ciphertext.subarray(1));
         if (preKeyProto.identityKey?.length === 33) {
             return new Uint8Array(preKeyProto.identityKey);
         }
@@ -31,7 +29,7 @@ function extractIdentityFromPkmsg(ciphertext) {
         return undefined;
     }
 }
-export function makeLibSignalRepository(auth, logger, pnToLIDFunc) {
+export function makeSignalRepository(auth, logger, pnToLIDFunc) {
     const lidMapping = new LIDMappingStore(auth.keys, logger, pnToLIDFunc);
     const storage = signalStorage(auth, lidMapping);
     const parsedKeys = auth.keys;
@@ -81,7 +79,7 @@ export function makeLibSignalRepository(auth, logger, pnToLIDFunc) {
         },
         async decryptMessage({ jid, type, ciphertext }) {
             const addr = jidToSignalProtocolAddress(jid);
-            const session = new libsignal.SessionCipher(storage, addr);
+            const session = new signal.SessionCipher(storage, addr);
             // Extract and save sender's identity key before decryption for identity change detection
             if (type === 'pkmsg') {
                 const identityKey = extractIdentityFromPkmsg(ciphertext);
@@ -113,7 +111,7 @@ export function makeLibSignalRepository(auth, logger, pnToLIDFunc) {
         },
         async encryptMessage({ jid, data }) {
             const addr = jidToSignalProtocolAddress(jid);
-            const cipher = new libsignal.SessionCipher(storage, addr);
+            const cipher = new signal.SessionCipher(storage, addr);
             // Use transaction to ensure atomicity
             return parsedKeys.transaction(async () => {
                 const { type: sigType, body } = await cipher.encrypt(data);
@@ -155,10 +153,9 @@ export function makeLibSignalRepository(auth, logger, pnToLIDFunc) {
         },
         async injectE2ESession({ jid, session }) {
             logger.trace({ jid }, 'injecting E2EE session');
-            const cipher = new libsignal.SessionBuilder(storage, jidToSignalProtocolAddress(jid));
+            const cipher = new signal.SessionBuilder(storage, jidToSignalProtocolAddress(jid));
             return parsedKeys.transaction(async () => {
-                // libsignal runtime accepts an absent prekey (initOutgoing checks `device.preKey && ...`)
-                // but the bundled .d.ts marks it required.
+                // a bundle without a one-time pre-key is valid (X3DH without DH4)
                 await cipher.initOutgoing(session);
             }, jid);
         },
@@ -280,7 +277,7 @@ export function makeLibSignalRepository(auth, logger, pnToLIDFunc) {
                     const pnSession = pnSessions[pnAddrStr];
                     if (pnSession) {
                         // Session exists (guaranteed from device discovery)
-                        const fromSession = libsignal.SessionRecord.deserialize(pnSession);
+                        const fromSession = signal.SessionRecord.deserialize(pnSession);
                         if (fromSession.haveOpenSession()) {
                             // Queue for bulk update: copy to LID, delete from PN
                             sessionUpdates[lidAddrStr] = fromSession.serialize();
@@ -319,7 +316,7 @@ const jidToSignalProtocolAddress = (jid) => {
     if (device === 99 && decoded.server !== 'hosted' && decoded.server !== 'hosted.lid') {
         throw new Error('Unexpected non-hosted device JID with device 99. This ID seems invalid. ID:' + jid);
     }
-    return new libsignal.ProtocolAddress(signalUser, finalDevice);
+    return new signal.ProtocolAddress(signalUser, finalDevice);
 };
 const jidToSignalSenderKeyName = (group, user) => {
     return new SenderKeyName(group, jidToSignalProtocolAddress(user));
@@ -348,7 +345,7 @@ function signalStorage({ creds, keys }, lidMapping) {
                 const wireJid = await resolveLIDSignalAddress(id);
                 const { [wireJid]: sess } = await keys.get('session', [wireJid]);
                 if (sess) {
-                    return libsignal.SessionRecord.deserialize(sess);
+                    return signal.SessionRecord.deserialize(sess);
                 }
             }
             catch (e) {

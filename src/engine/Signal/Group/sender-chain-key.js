@@ -1,4 +1,4 @@
-import { calculateMAC } from 'libsignal/src/crypto.js';
+import { calculateMAC } from '../../../signal/crypto.js';
 import { SenderMessageKey } from './sender-message-key.js';
 export class SenderChainKey {
     constructor(iteration, chainKey) {

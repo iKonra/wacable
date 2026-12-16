@@ -53,13 +53,13 @@
     "testing"
   ],
   "peerDependencies": {
+    "audio-decode": "*",
     "https-proxy-agent": ">=7",
-    "socks": ">=2.8",
-    "sharp": "*",
     "jimp": "*",
-    "music-metadata": "*",
     "link-preview-js": "*",
-    "audio-decode": "*"
+    "music-metadata": "*",
+    "sharp": "*",
+    "socks": ">=2.8"
   },
   "peerDependenciesMeta": {
     "https-proxy-agent": {
@@ -85,15 +85,16 @@
     }
   },
   "devDependencies": {
+    "@noble/curves": "^2.5.0",
     "@types/node": "^22.20.8",
     "@types/ws": "^8.18.2",
+    "libsignal": "^6.0.1",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12",
     "whatsapp-rust-bridge": "^0.5.4"
   },
   "dependencies": {
-    "libsignal": "^6.0.1",
     "protobufjs": "^7.6.6",
     "ws": "^8.23.2"
   }

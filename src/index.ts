@@ -20,7 +20,6 @@ export * from './telemetry/conn-log';
 export * from './send/send-guard';
 export * from './send/naturalness';
 export * from './net/proxy-agent';
-export * from './util/quiet-libsignal';
 export * from './transport/transport';
 export { createNativeTransport, type NativeTransportOptions } from './transport/native';
 export * from './trace/bus';
@@ -33,4 +32,7 @@ export { CloseReason } from './core/close';
 export { identityForPhone } from './identity/fingerprint';
 
 /** Lower-level modules, for custom pipelines. */
+/** The Signal protocol layer (MIT): sessions, curve, records. */
+export * as signal from './signal/index';
+
 export const core = { close, backoff, keepalive, ackWatch, offlineDrain, version, fingerprint };

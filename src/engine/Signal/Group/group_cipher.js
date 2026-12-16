@@ -1,4 +1,4 @@
-import { decrypt, encrypt } from 'libsignal/src/crypto.js';
+import { decrypt, encrypt } from '../../../signal/crypto.js';
 import { SenderKeyMessage } from './sender-key-message.js';
 import { SenderKeyName } from './sender-key-name.js';
 import { SenderKeyRecord } from './sender-key-record.js';

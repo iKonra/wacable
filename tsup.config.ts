@@ -12,6 +12,8 @@ export default defineConfig({
   treeshake: true,
   // `import.meta.url` in the CJS build and `__filename` in the ESM build.
   shims: true,
+  // @noble/* (MIT) is bundled into dist: no extra runtime dependency.
+  noExternal: [/^@noble\//],
   // Optional peers: loaded lazily, never bundled.
   external: ['socks', 'https-proxy-agent', 'sharp', 'jimp', 'music-metadata', 'link-preview-js', 'audio-decode']
 });

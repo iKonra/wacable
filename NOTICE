@@ -18,12 +18,17 @@ src/engine/WAProto/
   Protocol buffer definitions for WhatsApp Web, distributed with Baileys under
   the MIT License.
 
+@noble/curves and @noble/hashes (bundled into dist/)
+  https://github.com/paulmillr/noble-curves, Copyright (c) 2022 Paul Miller
+  (https://paulmillr.com), MIT License. Used for XEdDSA signing.
+
 -------------------------------------------------------------------------------
 Runtime dependencies (installed by npm, not included in this distribution)
 -------------------------------------------------------------------------------
 
-ws, protobufjs: MIT / BSD-3-Clause.
+ws (MIT), protobufjs (BSD-3-Clause).
 
-libsignal (GPL-3.0): TEMPORARY. Used for the 1:1 Signal sessions until
-wacable's own MIT implementation lands (docs/ROADMAP.md, phase F2). No wacable
-release is published to npm while this dependency remains.
+src/signal/ is wacable's own implementation of the Signal protocol, written
+from the public specifications (signal.org/docs/specifications). For
+compatibility it keeps the session storage format and wire encoding that
+existing WhatsApp clients use. It is MIT like the rest of wacable.

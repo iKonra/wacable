@@ -24,19 +24,19 @@ Strict TypeScript everywhere, ESM + CommonJS builds with declarations
 - Live smoke test (`npm run test:live`): a throwaway identity reaches the real
   servers and receives a QR.
 
-Runtime dependencies left: `ws`, `protobufjs`, and `libsignal` (temporary).
+**F2 — Own Signal implementation, MIT (0.2.0)**
+- `src/signal`: X25519 and XEdDSA (`node:crypto`, plus `@noble/curves` for
+  signing, bundled), X3DH, Double Ratchet, `WhisperMessage` /
+  `PreKeyWhisperMessage` encoded by hand. Group sender keys run on it too.
+- **Data compatibility**: same `SessionRecord` JSON and wire bytes; existing
+  sessions keep working without re-pairing.
+- Cross-tests (`test/signal`): conversations in both directions against the
+  previous library (dev-only), a session started by one and continued by the
+  other, identical serialization, and XEdDSA against a Rust implementation.
+- Hardening: signed pre-key signatures verified, copy-on-attempt decryption,
+  constant-time MACs, the Noise certificate chain actually verified.
 
-## F2 — Own Signal implementation (MIT)
-
-Replace `libsignal` (GPL-3.0). Blocks the first npm release.
-
-- X3DH, Double Ratchet, `PreKeyWhisperMessage` / `WhisperMessage`, sender keys
-  for groups, on `node:crypto` + `@noble/curves` (X25519, XEdDSA).
-- **Data compatibility**: same `SessionRecord` JSON and key format, so
-  existing sessions keep working without re-pairing.
-- Cross-tests against `libsignal` as a dev-only dependency.
-- Wire into `src/engine/Signal/libsignal.js` and `src/engine/Utils/crypto.js`;
-  delete `installQuietLibsignal`.
+Runtime dependencies left: `ws` and `protobufjs`.
 
 ## F3 — Core rewrite, measured
 
@@ -74,6 +74,6 @@ Rust → WASM is an option only for hot paths a benchmark proves worth it.
 
 ## F5 — Release
 
-- Version `0.2.0` on npm once F2 lands.
+- Version `0.2.0` on npm (no longer blocked: everything shipped is MIT).
 - Pluggable storage (`AuthStore` for file / SQLite / Redis), a persistent
   outbound queue honouring `retryInMs`.

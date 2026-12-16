@@ -57,6 +57,7 @@
 | `src/trace` | `TraceBus` |
 | `src/transport` | the `Transport` contract and the native transport |
 | `src/engine` | the protocol engine (JavaScript + declarations, being rewritten in TypeScript) |
+| `src/signal` | Signal protocol: curve (X25519/XEdDSA), X3DH, Double Ratchet, session records |
 | `src/crypto` | protocol crypto primitives |
 | `src/util` | errors, cache, mutex/queue, logger |
 
