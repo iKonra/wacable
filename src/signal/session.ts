@@ -30,6 +30,14 @@ const VERSION_BYTE = (VERSION << 4) | VERSION;
 const MAC_LENGTH = 8;
 /** How far ahead of the chain a message may be before we refuse to derive keys. */
 const MAX_SKIP = 2000;
+/**
+ * Skipped message keys kept per chain (oldest evicted), and receiving chains
+ * kept per session (oldest dropped): the same bounds as Signal's libsignal.
+ * Without them every ratchet turn added a chain forever, and every decryption
+ * cloned the whole, ever-growing record.
+ */
+export const MAX_MESSAGE_KEYS = 2000;
+export const MAX_RECEIVING_CHAINS = 5;
 
 const INFO_TEXT = Buffer.from('WhisperText');
 const INFO_RATCHET = Buffer.from('WhisperRatchet');
@@ -102,6 +110,9 @@ function fillMessageKeys(chain: Chain, counter: number): void {
     chain.chainKey.counter += 1;
   }
   chain.chainKey.key = key;
+  // Integer-like keys iterate in ascending order: the first ones are the oldest.
+  const stored = Object.keys(chain.messageKeys);
+  for (let i = 0; i < stored.length - MAX_MESSAGE_KEYS; i++) delete chain.messageKeys[stored[i]!];
 }
 
 function maybeStepRatchet(session: SessionEntry, remoteKey: Buffer, previousCounter: number): void {
@@ -113,6 +124,7 @@ function maybeStepRatchet(session: SessionEntry, remoteKey: Buffer, previousCoun
     delete previous.chainKey.key; // close the old receiving chain, keeping its skipped keys
   }
   ratchetStep(session, remoteKey, false);
+  session.pruneReceivingChains(MAX_RECEIVING_CHAINS);
   const ourChain = session.getChain(ratchet.ephemeralKeyPair.pubKey);
   if (ourChain) {
     ratchet.previousCounter = ourChain.chainKey.counter;

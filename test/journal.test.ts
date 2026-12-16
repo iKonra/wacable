@@ -54,3 +54,40 @@ test('without start() it does nothing', () => {
   const j = new InboundJournal({ dir: tmpDir() });
   assert.equal(j.add('L1', msg('A')), false);
 });
+
+test('a line torn by a crash mid-append does not swallow what is written after the restart', () => {
+  const dir = tmpDir();
+  const a = new InboundJournal({ dir });
+  a.start();
+  a.add('L1', msg('A'));
+  // crash in the middle of the next append: half a JSON line, no newline
+  fs.appendFileSync(a.file!, '{"t":"in","k":"L1|B","lineId":"L1","at":1,"key":{"id":"B"},"bo');
+  const b = new InboundJournal({ dir });
+  assert.equal(b.start().pending, 1);
+  b.add('L1', msg('C'));
+  const c = new InboundJournal({ dir });
+  c.start();
+  assert.deepEqual(c.pendingFor('L1').map((e) => e.key.id).sort(), ['A', 'C']);
+});
+
+test('a duplicate delivery is recorded once, and a finished message is not recorded again', () => {
+  const dir = tmpDir();
+  const j = new InboundJournal({ dir });
+  j.start();
+  assert.equal(j.add('L1', msg('A')), true);
+  assert.equal(j.add('L1', msg('A')), true, 'already pending: idempotent');
+  assert.equal(j.stats().pending, 1);
+  j.done('L1', 'A');
+  assert.equal(j.add('L1', msg('A')), false, 'recently finished: not journaled again');
+  assert.equal(j.stats().pending, 0);
+});
+
+test('same message id on two lines are two entries', () => {
+  const j = new InboundJournal({ dir: tmpDir() });
+  j.start();
+  j.add('L1', msg('A'));
+  j.add('L2', msg('A'));
+  j.done('L1', 'A');
+  assert.deepEqual(j.pendingFor('L2').map((e) => e.lineId), ['L2']);
+  assert.equal(j.pendingFor('L1').length, 0);
+});

@@ -7,7 +7,7 @@ export * as curve from './curve.js';
 export * as crypto from './crypto.js';
 export * as keyhelper from './keyhelper.js';
 export { ProtocolAddress, queueJob } from './address.js';
-export { SessionBuilder, SessionCipher, VERSION } from './session.js';
+export { SessionBuilder, SessionCipher, VERSION, MAX_MESSAGE_KEYS, MAX_RECEIVING_CHAINS } from './session.js';
 export type { SignalStorage, PreKeyBundle, EncryptResult } from './session.js';
 export { SessionRecord, SessionEntry, BaseKeyType, ChainType } from './record.js';
 export type { SessionRecordJSON, SessionEntryJSON } from './record.js';

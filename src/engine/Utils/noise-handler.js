@@ -1,9 +1,11 @@
+import { timingSafeEqual } from 'crypto';
 import { WacableError as Boom } from '../../util/errors.js';
 import { proto } from '../WAProto/index.js';
 import { NOISE_MODE, WA_CERT_DETAILS } from '../Defaults/index.js';
 import { decodeBinaryNode } from '../WABinary/index.js';
 import { aesDecryptGCM, aesEncryptGCM, Curve, hkdf, sha256 } from './crypto.js';
 const IV_LENGTH = 12;
+const timingSafeEqualBytes = (a, b) => a.length === b.length && timingSafeEqual(a, b);
 const EMPTY_BUFFER = Buffer.alloc(0);
 const generateIV = (counter) => {
     const iv = new ArrayBuffer(IV_LENGTH);
@@ -160,6 +162,16 @@ export const makeNoiseHandler = ({ keyPair: { private: privateKey, public: publi
             }
             if (issuerSerial !== WA_CERT_DETAILS.SERIAL) {
                 throw new Boom('certification match failed', { statusCode: 400 });
+            }
+            // wacable: the chain must certify THIS server's static key. Without
+            // this binding anyone could replay the (public) genuine chain next to
+            // a static key of their own and pass every check above.
+            const leafDetails = proto.CertChain.NoiseCertificate.Details.decode(leaf.details);
+            if (leafDetails.issuerSerial !== details.serial) {
+                throw new Boom('noise leaf certificate not issued by the intermediate', { statusCode: 400 });
+            }
+            if (!leafDetails.key || !timingSafeEqualBytes(leafDetails.key, decStaticContent)) {
+                throw new Boom('noise certificate does not match the server static key', { statusCode: 400 });
             }
             const keyEnc = encrypt(noiseKey.public);
             mixIntoKey(Curve.sharedKey(noiseKey.private, serverHello.ephemeral));

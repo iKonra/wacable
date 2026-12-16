@@ -41,7 +41,9 @@ function withLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-const fixFileName = (file: string): string => String(file).replace(/\//g, '__').replace(/:/g, '-');
+// Key ids come from protocol data (JIDs, group ids, server-sent key ids):
+// neither separator may survive, on any platform.
+const fixFileName = (file: string): string => String(file).replace(/[/\\]/g, '__').replace(/:/g, '-');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 let tmpSeq = 0;
 
@@ -132,7 +134,13 @@ export async function useFileAuthState(folder: string, { createCreds, reviveKey 
   if (!stat) await fsp.mkdir(folder, { recursive: true });
   await removeTmpLeftovers(folder);
 
-  const fileOf = (name: string) => path.join(folder, fixFileName(name));
+  const root = path.resolve(folder);
+  const fileOf = (name: string) => {
+    const file = path.join(root, fixFileName(name));
+    // defence in depth: a key file always sits directly in the session folder
+    if (path.dirname(file) !== root || name.includes('\0')) throw new Error(`wacable: invalid key file name ${JSON.stringify(name)}`);
+    return file;
+  };
   const credsPath = fileOf(CREDS_FILE);
   const backupPath = fileOf(BACKUP_FILE);
 

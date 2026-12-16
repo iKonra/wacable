@@ -27,15 +27,26 @@ await manager.startAll();   // reconnects, backoff and keepalive are handled for
 ```
 
 wacable is a WhatsApp Web (multi-device) client for Node.js, written in
-TypeScript. It speaks the protocol itself, and wraps it in everything that
+TypeScript. It ships its protocol engine inside the package, and wraps it in everything that
 decides whether a line stays alive and unbanned in production: crash-safe
 sessions, reconnects that do not look like a bot, multi-line management, a
 write-ahead journal for incoming messages, human-paced sending, and a trace
 bus that measures every node on the wire.
 
-It is a complete client on its own: the protocol engine and the Signal
-end-to-end encryption are wacable's own code (MIT). The only runtime
-dependencies are `ws` and `protobufjs`.
+It is a complete client on its own, with no external protocol library to
+install. Where the code comes from, precisely:
+
+- **`src/signal`** (1:1 sessions: X25519/XEdDSA, X3DH, Double Ratchet, wire
+  encoding) is wacable's own TypeScript, written from the Signal specifications.
+- **`src/engine`** (Noise handshake, binary node codec, messaging, app-state
+  sync, **group sender keys**, the protobuf schema) is a modified copy of
+  [Baileys](https://github.com/WhiskeySockets/Baileys) 7.0.1 (MIT), compiled
+  JavaScript with declarations, being rewritten module by module. See
+  [NOTICE](NOTICE).
+- Everything else (`Line`, `LineManager`, persistence, journal, tracing) is
+  wacable's own.
+
+The only runtime dependencies are `ws` and `protobufjs`.
 
 > [!WARNING]
 > wacable is **not affiliated with, authorized, maintained, sponsored or
@@ -100,8 +111,8 @@ after months of running many lines at once:
 
 ## Features
 
-- **Own protocol engine** — Noise handshake, binary node codec, multi-device messaging, app-state sync. Ships inside the package.
-- **Own Signal implementation** — X3DH, Double Ratchet and group sender keys in TypeScript (MIT), wire- and storage-compatible with existing sessions: no re-pairing.
+- **Bundled protocol engine** — Noise handshake (server certificate bound to the server's static key), binary node codec, multi-device messaging, app-state sync. Ships inside the package; derived from Baileys 7.0.1 (MIT).
+- **Own Signal implementation** — X3DH and the Double Ratchet in TypeScript (MIT), wire- and storage-compatible with existing sessions: no re-pairing. Group sender keys are still the engine's (Baileys-derived) code running on these primitives.
 - **`Line` / `LineManager`** — lifecycle state machine for one or many linked devices, staggered boot, orderly shutdown.
 - **Playwright-style automation** — `line.chat(n).send()`, `chat.ask()`, `waitForMessage()`, `sent.waitForAck('read')`, `waitForState()`, with timeouts and `AbortSignal`.
 - **`TraceBus`** — protocol-level observability with derived spans and latency percentiles, zero cost when unused; Prometheus and NDJSON exporters.
@@ -254,7 +265,9 @@ Every close is described (`describeClose`) and classified (`classifyClose`):
 | `bad_version` | 405 | refresh the WhatsApp Web version, retry |
 | `banned` | 403 | stop for good |
 
-A close **without** a status code is never treated as a ban. The retry counter
+A close **without** a status code is never treated as a ban, and neither is
+an HTTP error on the WebSocket upgrade (`info.source === 'websocket'`: a
+proxy's 403 is not WhatsApp's verdict); both are `transient`. The retry counter
 resets only after the connection has been open for 90 seconds.
 
 ### Sessions on disk
@@ -467,10 +480,11 @@ readNdjson('./data/trace/session.ndjson'); // events back, binary content as Buf
 
 ### Signal sessions
 
-End-to-end encryption runs on wacable's own implementation (`src/signal`):
-X25519 and XEdDSA, X3DH to open sessions, the Double Ratchet for messages, and
-sender keys for groups. You do not call it directly; `Line` does. It matters
-in three ways:
+End-to-end encryption for 1:1 sessions runs on wacable's own implementation
+(`src/signal`): X25519 and XEdDSA, X3DH to open sessions, the Double Ratchet
+for messages. Group sender keys (`src/engine/Signal/Group`) are Baileys-derived
+code that uses the same curve and cipher primitives. You do not call any of it
+directly; `Line` does. It matters in four ways:
 
 - **No re-pairing.** Sessions are stored in the same JSON format as before,
   so existing auth folders keep working.
@@ -480,6 +494,11 @@ in three ways:
   behind. MACs compare in constant time.
 - **Quiet.** Session state, which includes private keys, is never printed;
   `util.inspect` shows only `<SessionEntry [baseKey=…]>`.
+- **Bounded.** Like Signal's libsignal, a session keeps at most 5 receiving
+  chains and 2000 skipped message keys per chain (`signal.MAX_RECEIVING_CHAINS`,
+  `signal.MAX_MESSAGE_KEYS`). Before 0.2.0 a record grew with every ratchet
+  turn, forever. A message that arrives more than 5 ratchet turns late, or
+  after 2000 newer ones of its chain, can no longer be decrypted.
 
 The layer is exported as `signal` for tools and tests:
 

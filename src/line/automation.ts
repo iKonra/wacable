@@ -17,7 +17,7 @@ const STAGE_RANK: Record<AckStage, number> = { server_ack: 1, delivered: 2, read
 export type MessageMatcher = string | RegExp | ((msg: WaMessage) => boolean);
 
 export interface WaitOptions {
-  /** ms before rejecting with a TimeoutError (default 30 000) */
+  /** ms before rejecting with a TimeoutError (default 30 000; `Infinity` waits forever) */
   timeout?: number;
   signal?: AbortSignal;
 }
@@ -94,7 +94,13 @@ export function waitFor<T>(
       if (value !== undefined) finish(() => resolve(value as T));
     };
     const onAbort = () => finish(() => reject(signal?.reason ?? new Error('Aborted')));
-    const timer = setTimeout(() => finish(() => reject(new TimeoutError(`Timed out after ${timeout} ms waiting for ${what}`))), timeout);
+    if (typeof timeout !== 'number' || Number.isNaN(timeout) || timeout < 0) {
+      throw new TypeError(`timeout must be a non-negative number of ms, got ${String(timeout)}`);
+    }
+    // Node fires timers above 2^31-1 ms immediately: treat them as "no timeout".
+    const timer = timeout > MAX_TIMER_MS
+      ? undefined
+      : setTimeout(() => finish(() => reject(new TimeoutError(`Timed out after ${timeout} ms waiting for ${what}`))), timeout);
     if (signal?.aborted) return onAbort();
     signal?.addEventListener('abort', onAbort, { once: true });
     unsubscribe = subscribe(recheck, (err) => finish(() => reject(err)));
@@ -221,23 +227,30 @@ export class Chat {
   async ask(content: string | Record<string, any>, matcher?: MessageMatcher, opts: WaitOptions & { send?: Record<string, any> } = {}): Promise<WaMessage> {
     const { timeout = 30_000, signal: outer, send: sendOpts } = opts;
     const controller = new AbortController();
+    const forward = () => controller.abort(outer!.reason);
+    // The outer signal may live for the whole process (a shutdown signal):
+    // the listener must go when this call ends, whatever the outcome.
     if (outer) {
       if (outer.aborted) controller.abort(outer.reason);
-      else outer.addEventListener('abort', () => controller.abort(outer.reason), { once: true });
+      else outer.addEventListener('abort', forward, { once: true });
     }
-    const reply = this.waitForMessage(matcher, { timeout: MAX_TIMER_MS, signal: controller.signal });
+    const release = () => outer?.removeEventListener('abort', forward);
+    const reply = this.waitForMessage(matcher, { timeout: Infinity, signal: controller.signal });
     reply.catch(() => {}); // handled by the caller through the returned promise
     try {
       await this.send(content, sendOpts);
     } catch (err) {
       controller.abort(err);
+      release();
       throw err;
     }
-    const timer = setTimeout(
-      () => controller.abort(new TimeoutError(`Timed out after ${timeout} ms waiting for a reply in ${this.jid}`)),
-      timeout,
-    );
-    return reply.finally(() => clearTimeout(timer));
+    const timer = timeout > MAX_TIMER_MS
+      ? undefined
+      : setTimeout(() => controller.abort(new TimeoutError(`Timed out after ${timeout} ms waiting for a reply in ${this.jid}`)), timeout);
+    return reply.finally(() => {
+      clearTimeout(timer);
+      release();
+    });
   }
 
   /** Marks messages of this chat as read (blue ticks). */

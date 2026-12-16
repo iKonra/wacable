@@ -197,6 +197,45 @@ describe('hardening', () => {
     expect(ours.decodePreKeyWhisperMessage(legacyBytes)).toEqual(pk);
   });
 
+  test('a long conversation keeps the session record bounded', async () => {
+    const a = party('alice', 'ours');
+    const b = party('bob', 'ours');
+    await start(a, b);
+    await converse(a, b);
+    for (let turn = 0; turn < 200; turn++) {
+      const [x, y] = turn % 2 === 0 ? [a, b] : [b, a];
+      expect(await receive(y, x, await send(x, y, `t${turn}`))).toBe(`t${turn}`);
+    }
+    for (const p of [a, b]) {
+      const record = ours.SessionRecord.deserialize(JSON.parse([...p.sessions.values()][0]!));
+      const chains = [...record.getOpenSession()!.chains()];
+      // one sending chain plus at most MAX_RECEIVING_CHAINS receiving chains, like libsignal
+      expect(chains.length).toBeLessThanOrEqual(1 + ours.MAX_RECEIVING_CHAINS);
+    }
+  });
+
+  test('skipped message keys are capped per chain (oldest evicted)', async () => {
+    const a = party('alice', 'ours');
+    const b = party('bob', 'ours');
+    await start(a, b);
+    await converse(a, b);
+    // Two long bursts on the same chain; only the last message of each reaches Bob.
+    const all = [];
+    for (let round = 0; round < 2; round++) {
+      const burst = [];
+      for (let i = 0; i < 1500; i++) burst.push(await send(a, b, `r${round}-${i}`));
+      expect(await receive(b, a, burst[burst.length - 1]!)).toBe(`r${round}-1499`);
+      all.push(...burst);
+    }
+    const record = ours.SessionRecord.deserialize(JSON.parse(b.sessions.get('alice.1')!));
+    for (const [, chain] of record.getOpenSession()!.chains()) {
+      expect(Object.keys(chain.messageKeys).length).toBeLessThanOrEqual(ours.MAX_MESSAGE_KEYS);
+    }
+    // the most recent skipped keys are kept, the oldest are gone
+    expect(await receive(b, a, all[all.length - 2]!)).toBe('r1-1498');
+    await expect(receive(b, a, all[0]!)).rejects.toBeInstanceOf(ours.MessageCounterError);
+  }, 30_000);
+
   test('records never print keys', async () => {
     const { inspect } = await import('node:util');
     const a = party('alice', 'ours');

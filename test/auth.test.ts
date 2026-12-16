@@ -62,3 +62,35 @@ test('clear() removes the session', async () => {
   assert.equal(fs.existsSync(dir), false);
   await assert.rejects(a.saveCreds(), /ENOENT/);
 });
+
+test('key ids never escape the session folder', async () => {
+  const root = tmpDir();
+  const dir = path.join(root, 'line');
+  const a = await useFileAuthState(dir, { createCreds });
+  for (const id of ['../../evil', '..\\..\\evil', 'a/b', 'x\\y']) {
+    await a.state.keys.set({ session: { [id]: { v: 1 } } });
+    assert.deepEqual((await a.state.keys.get('session', [id]))[id], { v: 1 });
+  }
+  // every file landed inside the session folder, none next to it
+  assert.deepEqual(fs.readdirSync(root), ['line']);
+  await assert.rejects(a.state.keys.get('session', ['a\0b']), /invalid key file name/);
+});
+
+test('crash between temp write and rename: the old value stays and the leftover is cleaned', async () => {
+  const dir = tmpDir();
+  const a = await useFileAuthState(dir, { createCreds });
+  await a.saveCreds();
+  // what a crash mid-write leaves behind: a partial temp file, the real file untouched
+  fs.writeFileSync(path.join(dir, 'creds.json.999.1.tmp'), '{"noiseKey":');
+  const b = await useFileAuthState(dir, { createCreds });
+  assert.equal(b.credsSource, 'file');
+  assert.equal(fs.readdirSync(dir).some((n) => n.endsWith('.tmp')), false);
+});
+
+test('concurrent writes of one key are serialized: the last write wins, the file is never torn', async () => {
+  const dir = tmpDir();
+  const a = await useFileAuthState(dir, { createCreds });
+  await Promise.all(Array.from({ length: 50 }, (_, i) => a.state.keys.set({ session: { s: { i, pad: 'x'.repeat(5000) } } })));
+  const raw = fs.readFileSync(path.join(dir, 'session-s.json'), 'utf8');
+  assert.equal(BufferJSON.parse(raw).i, 49);
+});

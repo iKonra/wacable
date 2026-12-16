@@ -20,7 +20,11 @@ export const CloseReason = Object.freeze({
 
 export type CloseReason = typeof CloseReason[keyof typeof CloseReason];
 
-export function classifyClose({ statusCode, conflictType }: { statusCode?: number; conflictType?: string | null } = {}): CloseReason {
+export function classifyClose({ statusCode, conflictType, source }: { statusCode?: number; conflictType?: string | null; source?: CloseInfo['source'] } = {}): CloseReason {
+  // An HTTP status on the WebSocket upgrade comes from whatever answered the
+  // HTTP request (a proxy, a CDN, a captive portal), not from WhatsApp's
+  // verdict on the account: it must never ban the line or wipe its session.
+  if (source === 'websocket') return CloseReason.TRANSIENT;
   if (statusCode === 403) return CloseReason.BANNED;
   if (conflictType === 'replaced' || statusCode === 440) return CloseReason.REPLACED;
   if (statusCode === 401 || conflictType === 'device_removed') return CloseReason.LOGGED_OUT;
@@ -35,7 +39,15 @@ export function classifyClose({ statusCode, conflictType }: { statusCode?: numbe
 export interface CloseInfo {
   statusCode: number | undefined;
   message: string;
-  source: 'local' | 'stream' | 'failure';
+  /**
+   * - `stream`: <stream:error> from the server on an open connection
+   * - `failure`: <failure> from the server during login
+   * - `websocket`: the WebSocket itself failed (network error, or an HTTP
+   *   error status on the upgrade request); `statusCode` is then an HTTP
+   *   status from whatever answered, not a WhatsApp code
+   * - `local`: anything else we decided ourselves
+   */
+  source: 'local' | 'stream' | 'failure' | 'websocket';
   conflictType: string | null;
   streamTag: string | null;
   failureReason: string | null;
@@ -56,7 +68,8 @@ export interface CloseErrorLike {
  * Extracts everything the server said from a close error. Distinguishes:
  *  - `stream`: <stream:error> on an open connection (e.g. device_removed)
  *  - `failure`: <failure> during login (credentials rejected, bans)
- *  - `local`: anything we caused ourselves or a plain network error
+ *  - `websocket`: the socket failed (network error or HTTP error on the upgrade)
+ *  - `local`: anything we caused ourselves
  */
 export function describeClose(error: unknown): CloseInfo {
   const e = (error && typeof error === 'object' ? error : {}) as CloseErrorLike;
@@ -73,7 +86,9 @@ export function describeClose(error: unknown): CloseInfo {
     location: null
   };
   const data = e.data;
-  if (/^Stream Errored/.test(out.message)) {
+  if (/^WebSocket Error/.test(out.message)) {
+    out.source = 'websocket';
+  } else if (/^Stream Errored/.test(out.message)) {
     out.source = 'stream';
     if (data && typeof data === 'object') {
       out.streamTag = data.tag || null;
@@ -143,6 +158,7 @@ export interface ProxyFailureInput {
   pairing?: boolean;
   hasProxy?: boolean;
   established?: boolean;
+  source?: CloseInfo['source'];
 }
 
 /**
@@ -151,9 +167,11 @@ export interface ProxyFailureInput {
  * never counts (that happens for normal WhatsApp reasons too), and a 515 right
  * after pairing is part of linking.
  */
-export function isProxyFailure({ reason, statusCode, pairing, hasProxy, established }: ProxyFailureInput = {}): boolean {
+export function isProxyFailure({ reason, statusCode, pairing, hasProxy, established, source }: ProxyFailureInput = {}): boolean {
   if (!hasProxy) return false;
-  if (statusCode === 515) return !pairing;
+  if (source !== 'websocket' && statusCode === 515) return !pairing;
   if (established) return false;
+  // the upgrade never reached WhatsApp: an HTTP error status came back through the proxy
+  if (source === 'websocket' && /Unexpected server response/i.test(String(reason || ''))) return true;
   return PROXY_NET_ERROR_RE.test(String(reason || ''));
 }

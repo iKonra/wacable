@@ -97,6 +97,16 @@ export class SessionEntry {
     delete this._chains[id];
   }
 
+  /**
+   * Keeps the `max` most recent receiving chains. Chains are stored in
+   * creation order (string keys keep insertion order, also through JSON), so
+   * the first receiving chains found are the oldest.
+   */
+  pruneReceivingChains(max: number): void {
+    const receiving = Object.keys(this._chains).filter((id) => this._chains[id]!.chainType === ChainType.RECEIVING);
+    for (let i = 0; i < receiving.length - max; i++) delete this._chains[receiving[i]!];
+  }
+
   *chains(): Generator<[Buffer, Chain]> {
     for (const [k, v] of Object.entries(this._chains)) yield [buf(k), v];
   }

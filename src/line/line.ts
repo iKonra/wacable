@@ -230,10 +230,16 @@ export class Line extends EventEmitter<LineEvents> {
     if (this._timer.unref) this._timer.unref();
   }
 
-  /** Connects (or reconnects). Resolves once the connection attempt started. */
+  /**
+   * Connects (or reconnects). Resolves once the connection attempt started.
+   * Resumes a stopped line; a banned line stays banned.
+   */
   async start(): Promise<void> {
-    if (this.state === 'connecting' || this.state === 'open') return;
+    if (this.state === 'connecting' || this.state === 'open' || this.state === 'banned') return;
     this._manualLogout = false;
+    // _connect() refuses to run while 'stopped' (so a late timer cannot revive
+    // a stopped line): an explicit start() is what lifts that.
+    if (this.state === 'stopped') this._setState('idle');
     await this._connect();
   }
 
@@ -361,7 +367,7 @@ export class Line extends EventEmitter<LineEvents> {
       this.connLog.record({
         t: 'close', lineId: this.id, code: info.statusCode, reason: info.conflictType || info.failureReason || info.message,
         kind: reason, upMs, established: wasOpen, proxy: proxyLabel(this.proxy),
-        proxyFault: isProxyFailure({ reason: info.message, statusCode: info.statusCode, pairing: this._pairing, hasProxy: !!this.proxy, established: wasOpen })
+        proxyFault: isProxyFailure({ reason: info.message, statusCode: info.statusCode, pairing: this._pairing, hasProxy: !!this.proxy, established: wasOpen, source: info.source })
       });
     }
     if (this.state === 'stopped') return;

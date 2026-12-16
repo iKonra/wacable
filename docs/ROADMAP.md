@@ -27,7 +27,9 @@ Strict TypeScript everywhere, ESM + CommonJS builds with declarations
 **F2 — Own Signal implementation, MIT (0.2.0)**
 - `src/signal`: X25519 and XEdDSA (`node:crypto`, plus `@noble/curves` for
   signing, bundled), X3DH, Double Ratchet, `WhisperMessage` /
-  `PreKeyWhisperMessage` encoded by hand. Group sender keys run on it too.
+  `PreKeyWhisperMessage` encoded by hand. Group sender keys still use the
+  engine's Baileys-derived code (`src/engine/Signal/Group`) on these primitives;
+  porting them is pending.
 - **Data compatibility**: same `SessionRecord` JSON and wire bytes; existing
   sessions keep working without re-pairing.
 - Cross-tests (`test/signal`): conversations in both directions against the

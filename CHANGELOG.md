@@ -4,11 +4,40 @@
 
 First release on npm.
 
+### Audit fixes
+
+- **Security — Noise server authentication**: the certificate chain was
+  verified, but nothing tied it to the static key the server used in the
+  handshake. Anyone in the network path could replay the (public) genuine
+  chain next to a static key of their own and pass every check (MITM). The
+  leaf certificate must now certify the server's static key and be issued by
+  the intermediate. Covered by a replay test (`test/noise.test.ts`) and the
+  live smoke test.
+- **Fixed — false bans and false logouts**: an HTTP error on the WebSocket
+  upgrade (e.g. a proxy or CDN answering 403 or 401) was read as WhatsApp's
+  verdict: 403 marked the line `banned` for good, 401 started the logout
+  verification and could wipe a valid session. Such closes are now
+  `transient` (`CloseInfo.source` is `'websocket'`) and count as proxy
+  failures when a proxy is in use.
+- **Fixed**: `line.start()` after `line.stop()` did nothing; it now resumes
+  the line. A banned line still never restarts.
+- **Fixed — unbounded Signal sessions**: every ratchet turn added a receiving
+  chain that was never removed (≈500 chains / 53 KB after 1 000 turns, and
+  every decryption cloned the whole record). Now at most 5 receiving chains
+  and 2 000 skipped keys per chain, the bounds libsignal uses (≈1.4 KB flat).
+- **Fixed**: `chat.ask()` left one listener on the caller's `AbortSignal` per
+  call (a leak with a process-wide shutdown signal); `timeout: Infinity` (or
+  anything above 2³¹-1 ms) timed out immediately instead of never.
+- Hardened: key file names can never leave the session folder (backslashes
+  are escaped too, for Windows).
+- Docs: the README now says precisely which code is wacable's and which is
+  derived from Baileys (the engine, including group sender keys).
+
 wacable becomes its own WhatsApp Web client. `npm install wacable` is all it
 takes: no external protocol library to install first.
 
-- **Own engine** (`src/engine`): the protocol implementation now ships inside
-  wacable. Its third-party helpers were replaced by wacable's own modules:
+- **Bundled engine** (`src/engine`, derived from Baileys 7.0.1, MIT): the
+  protocol implementation now ships inside wacable. Its third-party helpers were replaced by wacable's own modules:
   errors (`WacableError`), caches, mutex/queue, structured logger, and the
   HKDF / MD5 / app-state keys / LT-hash primitives (cross-checked byte for
   byte against the previous implementation).
