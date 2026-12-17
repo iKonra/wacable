@@ -2,12 +2,12 @@
  * Minimal bot: pair by QR, answer "ping" with "pong", survive restarts, and
  * print live protocol metrics every minute.
  *
- *   npm install wacable qrcode-terminal
+ *   npm install @ikonra/wacable qrcode-terminal
  *   node examples/basic.js
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, ConnectionLog, TraceBus } from 'wacable';
+import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, ConnectionLog, TraceBus } from '@ikonra/wacable';
 
 const data = path.join(path.dirname(fileURLToPath(import.meta.url)), '.data');
 const trace = new TraceBus();

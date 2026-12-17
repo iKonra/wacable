@@ -10,3 +10,4 @@ storage/
 *.ndjson
 creds.json*
 dist/
+.data/

@@ -15,6 +15,8 @@
  *   'logged_out' ({ cause, verified })
  *   'banned'     (info)
  *   'warn'       ({ code, ...details })            keepalive failures, deaf socket, offline drain
+ *   'call'       (CallEvent)                       call offers and state changes, as the server reports them
+ *   'incomingCall' (VoiceCall)                     an incoming 1:1 voice call you can answer()
  */
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -35,11 +37,13 @@ import { NaturalnessError, type NaturalnessChecker } from '../send/naturalness';
 import type { SendGuard, SendCheckContext } from '../send/send-guard';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
-import { assertTransport, toJid, type Connection, type MessageKey, type MessagesUpsert, type Receipt, type Transport, type WaMessage } from '../transport/transport';
+import { assertTransport, toJid, type BlocklistUpdate, type CallEvent, type Connection, type MessageKey, type MessagesUpsert, type Receipt, type Transport, type WaMessage } from '../transport/transport';
 import { AckTracker, Chat, matches, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
 import { createNativeTransport } from '../transport/native';
+import { CallController, type VoiceCall } from '../voip/calls';
+import { loadOpusCodec, type AudioCodec } from '../voip/codec';
 
 const META_FILE = 'wacable.json';
 
@@ -85,6 +89,22 @@ export interface LineOptions {
   clearAuthOnLogout?: boolean;
   /** journal entries younger than this are left to the live flow (default 30 s) */
   replayMinAgeMs?: number;
+  /**
+   * Declines incoming calls automatically: `true` for every call, or a
+   * function that decides per call (return true to decline). Default: never.
+   */
+  rejectCalls?: boolean | ((call: CallEvent) => boolean | Promise<boolean>);
+  /** voice calls (`line.call()`, `incomingCall`) */
+  calls?: CallOptions;
+}
+
+export interface CallOptions {
+  /** a fresh codec per call (default: Opus from `opusscript` or `@discordjs/opus`) */
+  codec?: () => AudioCodec | Promise<AudioCodec>;
+  /** offered / accepted audio rates (default ['8000'], which steers the peer onto Opus) */
+  audioRates?: string[];
+  /** stop ringing an unanswered call after this long (default 60 s) */
+  ringTimeoutMs?: number;
 }
 
 export interface SendOptions {
@@ -128,6 +148,12 @@ export interface LineEvents {
   ack: [info: { id: string; error?: string }];
   /** delivered / read / played receipt of a message this line sent */
   receipt: [receipt: Receipt];
+  /** incoming call offer, or a state change of a call (accept, reject, timeout, terminate…) */
+  call: [call: CallEvent & { rejected?: boolean }];
+  /** someone was blocked or unblocked (here or on another device) */
+  blocklist: [update: BlocklistUpdate];
+  /** an incoming 1:1 voice call: `answer()`, `reject()`, listen for `audio` (only emitted while someone listens) */
+  incomingCall: [call: VoiceCall];
 }
 
 type LineError = Error & { code?: string };
@@ -147,6 +173,10 @@ export class Line extends EventEmitter<LineEvents> {
   trace: TraceBus | null;
   clearAuthOnLogout: boolean;
   replayMinAgeMs: number;
+  rejectCalls: LineOptions['rejectCalls'];
+  callOptions: CallOptions;
+  private _calls: CallController | null = null;
+  private _callDecisions = new Map<string, Promise<boolean>>();
   state: LineState = 'idle';
   /** delivery progress of what this line sent (bounded) */
   readonly acks = new AckTracker();
@@ -175,7 +205,7 @@ export class Line extends EventEmitter<LineEvents> {
   constructor({
     id, transport, authDir, phone = null, proxy = null, logger = noopLogger,
     versionStore = null, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null,
-    clearAuthOnLogout = true, replayMinAgeMs = 30000
+    clearAuthOnLogout = true, replayMinAgeMs = 30000, rejectCalls = false, calls = {}
   }: LineOptions) {
     super();
     if (!id) throw new TypeError('Line: id is required');
@@ -194,6 +224,8 @@ export class Line extends EventEmitter<LineEvents> {
     this.trace = trace;
     this.clearAuthOnLogout = clearAuthOnLogout;
     this.replayMinAgeMs = replayMinAgeMs;
+    this.rejectCalls = rejectCalls;
+    this.callOptions = calls;
     this._stable = new StableTimer({ onStable: () => { this.attempts = 0; } });
     this._meta = this._readMeta();
   }
@@ -302,6 +334,11 @@ export class Line extends EventEmitter<LineEvents> {
       this.acks.note(receipt.id, receipt.status);
       this.emit('receipt', receipt);
     }));
+    conn.on('call', live((call: CallEvent) => { void this._onCall(call); }));
+    this._wireCalls(conn);
+    conn.on('blocklist', live((update: BlocklistUpdate) => {
+      if (update && Array.isArray(update.jids) && update.jids.length) this.emit('blocklist', update);
+    }));
     conn.on('offline:preview', live(() => this._drain && this._drain.preview()));
     conn.on('offline:activity', live(() => this._drain && this._drain.activity()));
     conn.on('offline:complete', live(() => this._drain && this._drain.complete()));
@@ -345,6 +382,8 @@ export class Line extends EventEmitter<LineEvents> {
 
   private _teardown(): void {
     this._stable.disarm();
+    if (this._calls) this._calls.dispose();
+    this._calls = null;
     if (this._keepalive) this._keepalive.stop();
     if (this._ack) this._ack.stop();
     if (this._drain) this._drain.stop();
@@ -511,6 +550,118 @@ export class Line extends EventEmitter<LineEvents> {
 
   /** Marks messages as read. */
   read(keys: MessageKey[]): Promise<void> { return this._conn ? this._conn.read(keys) : Promise.resolve(); }
+
+  // ---- contacts: blocking ---------------------------------------------
+
+  /** Blocks a user (phone number or JID). They can no longer message or call this line. */
+  async block(chat: string): Promise<void> {
+    const conn = this._openConn('updateBlock');
+    await conn.updateBlock!(toJid(chat), 'block');
+  }
+
+  /** Unblocks a user (phone number or JID). */
+  async unblock(chat: string): Promise<void> {
+    const conn = this._openConn('updateBlock');
+    await conn.updateBlock!(toJid(chat), 'unblock');
+  }
+
+  /**
+   * JIDs this account has blocked, as WhatsApp reports them. Recent accounts
+   * report `…@lid` ids rather than phone numbers.
+   */
+  async blocklist(): Promise<string[]> {
+    const conn = this._openConn('fetchBlocklist');
+    return conn.fetchBlocklist!();
+  }
+
+  // ---- calls ----------------------------------------------------------
+
+  /** Declines an incoming call (the `call` event with status `offer`). */
+  async rejectCall(call: Pick<CallEvent, 'id' | 'from'>): Promise<void> {
+    if (!call || !call.id || !call.from) throw new TypeError('rejectCall: call.id and call.from are required');
+    const conn = this._openConn('rejectCall');
+    await conn.rejectCall!(call.id, call.from);
+  }
+
+  /**
+   * Rings a user (phone number or JID). Resolves once the offer is out; follow
+   * the call with its `state` event, hear it with `audio`, talk with `sendAudio()`.
+   * Needs an Opus codec (`npm install opusscript`) unless `calls.codec` is set.
+   */
+  async call(chat: string): Promise<VoiceCall> {
+    if (!this._conn || this.state !== 'open') throw Object.assign(new Error('The line is not connected'), { code: 'LINE_OFFLINE' });
+    if (!this._calls) throw Object.assign(new Error(`The transport "${this.transport.name}" does not support calls`), { code: 'NOT_SUPPORTED' });
+    return this._calls.place(chat);
+  }
+
+  /** Voice calls in progress on this line. */
+  activeCalls(): VoiceCall[] { return this._calls ? this._calls.active() : []; }
+
+  private _wireCalls(conn: Connection): void {
+    if (this._calls) this._calls.dispose();
+    this._calls = null;
+    if (!conn.callAdapter) return;
+    const opts = this.callOptions || {};
+    const ctl = new CallController(conn.callAdapter, {
+      codec: opts.codec || (() => loadOpusCodec()),
+      audioRates: opts.audioRates,
+      ringTimeoutMs: opts.ringTimeoutMs,
+      acceptIncoming: async ({ callId, creator }) => {
+        if (this.listenerCount('incomingCall') === 0) return false;
+        const event: CallEvent = { id: callId, from: creator, chatId: creator, status: 'offer', isVideo: false, isGroup: false, offline: false, at: Date.now() };
+        return !(await this._shouldDecline(event));
+      }
+    });
+    ctl.on('incoming', (call: VoiceCall) => this.emit('incomingCall', call));
+    ctl.on('warn', (w: { code: string }) => this.emit('warn', { ...w, code: w.code }));
+    this._calls = ctl;
+  }
+
+  /** The `rejectCalls` verdict for one call, asked once even when two paths need it. */
+  private _shouldDecline(call: CallEvent): Promise<boolean> {
+    const policy = this.rejectCalls;
+    if (!policy) return Promise.resolve(false);
+    let verdict = this._callDecisions.get(call.id);
+    if (!verdict) {
+      verdict = Promise.resolve().then(() => (typeof policy === 'function' ? policy(call) : true)).then((v) => !!v, () => false);
+      this._callDecisions.set(call.id, verdict);
+      setTimeout(() => this._callDecisions.delete(call.id), 120_000).unref?.();
+    }
+    return verdict;
+  }
+
+  private async _onCall(call: CallEvent): Promise<void> {
+    if (!call || !call.id) return;
+    let rejected = false;
+    if (call.status === 'offer' && !call.offline && this.rejectCalls && this._conn && typeof this._conn.rejectCall === 'function') {
+      try {
+        const decline = await this._shouldDecline(call);
+        if (decline) {
+          await this._conn.rejectCall(call.id, call.from);
+          rejected = true;
+        }
+      } catch (err) {
+        this.logger.warn({ err, lineId: this.id, callId: call.id }, 'could not decline call');
+        this.emit('warn', { code: 'CALL_REJECT_FAILED', callId: call.id });
+      }
+    }
+    this.emit('call', rejected ? { ...call, rejected } : call);
+  }
+
+  /** The live connection, if it is open and the transport implements `method`. */
+  private _openConn(method: 'updateBlock' | 'fetchBlocklist' | 'rejectCall'): Connection {
+    if (!this._conn || this.state !== 'open') {
+      const err: LineError = new Error('The line is not connected');
+      err.code = 'LINE_OFFLINE';
+      throw err;
+    }
+    if (typeof this._conn[method] !== 'function') {
+      const err: LineError = new Error(`The transport "${this.transport.name}" does not support ${method}()`);
+      err.code = 'NOT_SUPPORTED';
+      throw err;
+    }
+    return this._conn;
+  }
 
   // ---- automation (Playwright-style) ----------------------------------
 

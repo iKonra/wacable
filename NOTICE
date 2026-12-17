@@ -18,6 +18,15 @@ src/engine/WAProto/
   Protocol buffer definitions for WhatsApp Web, distributed with Baileys under
   the MIT License.
 
+src/voip/ and test/fixtures/voip/
+  Ported from meowcaller (https://github.com/purpshell/meowcaller),
+  Copyright (c) 2026 Rajeh Taher, MIT License: call media keys (E2E and
+  hop-by-hop SRTP, WARP tags), RTP/RTCP and STUN framing, the media pipeline,
+  the call signaling stanzas, the call flow (calls.ts, media-session.ts) and
+  the relay channel layout (relay-channel.ts). The known-answer vectors in
+  test/fixtures/voip/ come from the same project. The DTLS and SCTP
+  implementations (dtls.ts, sctp.ts, cert.ts) are wacable's own.
+
 @noble/curves and @noble/hashes (bundled into dist/)
   https://github.com/paulmillr/noble-curves, Copyright (c) 2022 Paul Miller
   (https://paulmillr.com), MIT License. Used for XEdDSA signing.

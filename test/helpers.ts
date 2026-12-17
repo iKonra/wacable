@@ -17,6 +17,12 @@ export interface FakeConnection extends Connection {
   opts: ConnectOptions;
   sent: WaMessage[];
   presences: string[];
+  /** block / unblock calls, in order */
+  blocks: Array<{ jid: string; action: 'block' | 'unblock' }>;
+  /** server-side block list the fake reports */
+  blocked: Set<string>;
+  /** declined calls */
+  rejectedCalls: Array<{ callId: string; from: string }>;
   open(me?: { id: string }): void;
   close(err: unknown): void;
 }
@@ -24,7 +30,7 @@ export interface FakeConnection extends Connection {
 export type FakeTransport = Transport & { conns: FakeConnection[] };
 
 /** In-memory transport for driving Line in tests. */
-export function fakeTransport(): FakeTransport {
+export function fakeTransport(fake: { extend?: (conn: FakeConnection) => void } = {}): FakeTransport {
   const conns: FakeConnection[] = [];
   let n = 0;
   return {
@@ -40,6 +46,9 @@ export function fakeTransport(): FakeTransport {
         opts,
         sent: [] as WaMessage[],
         presences: [] as string[],
+        blocks: [] as Array<{ jid: string; action: 'block' | 'unblock' }>,
+        blocked: new Set<string>(),
+        rejectedCalls: [] as Array<{ callId: string; from: string }>,
         status: () => status,
         ping: async () => {},
         requestOfflineBatch: async () => {},
@@ -53,9 +62,16 @@ export function fakeTransport(): FakeTransport {
         requestPairingCode: async () => 'ABCD1234',
         end: () => { if (status !== 'closed') { status = 'closed'; c.emit('close', new Error('Connection Closed')); } },
         logout: async () => {},
+        updateBlock: async (jid: string, action: 'block' | 'unblock') => {
+          c.blocks.push({ jid, action });
+          if (action === 'block') c.blocked.add(jid); else c.blocked.delete(jid);
+        },
+        fetchBlocklist: async () => [...c.blocked],
+        rejectCall: async (callId: string, from: string) => { c.rejectedCalls.push({ callId, from }); },
         open: (me = { id: '5490000000001:1@s.whatsapp.net' }) => { status = 'open'; c.emit('open', { me }); },
         close: (err: unknown) => { status = 'closed'; c.emit('close', err); }
       });
+      if (fake.extend) fake.extend(c);
       conns.push(c);
       return c;
     }

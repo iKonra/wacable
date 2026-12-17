@@ -8,6 +8,7 @@
 import type { EventEmitter } from 'node:events';
 import type { Agent } from 'node:https';
 import type { Logger } from '../util/logger';
+import type { CallAdapter } from '../voip/calls';
 
 export type WaVersion = [number, number, number];
 
@@ -92,6 +93,35 @@ export interface Receipt {
   status: 'delivered' | 'read' | 'played';
 }
 
+/** Call lifecycle as the server reports it. */
+export type CallStatus = 'offer' | 'ringing' | 'preaccept' | 'transport' | 'relaylatency' | 'timeout' | 'reject' | 'accept' | 'terminate';
+
+/** A call signal for this account (incoming offer, or a state change of a call). */
+export interface CallEvent {
+  /** call id */
+  id: string;
+  /** who started the call */
+  from: string;
+  /** chat the signal came through */
+  chatId: string;
+  /** caller's phone JID when the server includes it */
+  callerPn?: string;
+  status: CallStatus;
+  isVideo?: boolean;
+  isGroup?: boolean;
+  groupJid?: string;
+  /** delivered while the line was offline */
+  offline: boolean;
+  /** ms since epoch */
+  at: number;
+}
+
+/** Someone was blocked (`add`) or unblocked (`remove`), here or on another device. */
+export interface BlocklistUpdate {
+  jids: string[];
+  type: 'add' | 'remove';
+}
+
 /**
  * A live connection. Events:
  *   'qr' (qr: string)                       pairing QR
@@ -102,6 +132,8 @@ export interface Receipt {
  *   'ack' ({ id: string, error?: string })  server ack of an outgoing message
  *   'receipt' (Receipt)                    an outgoing message was delivered / read / played
  *   'offline:preview' | 'offline:activity' | 'offline:complete'
+ *   'call' (CallEvent)                      incoming call offer or call state change
+ *   'blocklist' (BlocklistUpdate)           block list changed
  */
 export interface Connection extends EventEmitter {
   status(): ConnStatus;
@@ -114,6 +146,14 @@ export interface Connection extends EventEmitter {
   requestPairingCode(phone: string): Promise<string>;
   end(reason?: Error): void;
   logout(): Promise<void>;
+  /** blocks or unblocks a user (optional: without it Line throws NOT_SUPPORTED) */
+  updateBlock?(jid: string, action: 'block' | 'unblock'): Promise<void>;
+  /** JIDs this account has blocked, as the server reports them (often `@lid`) */
+  fetchBlocklist?(): Promise<string[]>;
+  /** declines an incoming call */
+  rejectCall?(callId: string, from: string): Promise<void>;
+  /** voice calls: raw call stanzas, call-key encryption and device lists (optional) */
+  callAdapter?: CallAdapter;
 }
 
 export interface ProtoCodec {

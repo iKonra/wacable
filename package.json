@@ -1,5 +1,5 @@
 {
-  "name": "wacable",
+  "name": "@ikonra/wacable",
   "version": "0.2.0",
   "description": "WhatsApp Web client for Node.js with its own protocol engine and Signal encryption (MIT, TypeScript): crash-safe sessions, smart reconnects, multi-line management, inbound journal, human-paced sending and protocol-level tracing.",
   "license": "MIT",
@@ -75,11 +75,13 @@
     "typescript"
   ],
   "peerDependencies": {
+    "@discordjs/opus": "*",
     "audio-decode": "*",
     "https-proxy-agent": ">=7",
     "jimp": "*",
     "link-preview-js": "*",
     "music-metadata": "*",
+    "opusscript": "*",
     "sharp": "*",
     "socks": ">=2.8"
   },
@@ -103,6 +105,12 @@
       "optional": true
     },
     "audio-decode": {
+      "optional": true
+    },
+    "opusscript": {
+      "optional": true
+    },
+    "@discordjs/opus": {
       "optional": true
     }
   },

@@ -8,6 +8,8 @@ import * as fingerprint from './identity/fingerprint';
 
 // lines
 export * from './line/line';
+export type { VoiceCall, VoiceCallState } from './voip/calls';
+export type { AudioCodec } from './voip/codec';
 export * from './line/line-manager';
 export { Chat, SentMessage, AckTracker, TimeoutError, AckError, textOf, type AckStage, type MessageMatcher, type WaitOptions } from './line/automation';
 
@@ -35,6 +37,9 @@ export { identityForPhone } from './identity/fingerprint';
 
 /** The Signal protocol layer (MIT): sessions, curve, records. */
 export * as signal from './signal/index';
+
+/** Call (VoIP) building blocks: media keys, RTP/RTCP, STUN, signaling stanzas. */
+export * as voip from './voip/index';
 
 /** Lower-level modules, for custom pipelines. */
 export const core = { close, backoff, keepalive, ackWatch, offlineDrain, version, fingerprint };

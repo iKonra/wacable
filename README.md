@@ -1,6 +1,6 @@
 # wacable
 
-[![npm](https://img.shields.io/npm/v/wacable.svg)](https://www.npmjs.com/package/wacable)
+[![npm](https://img.shields.io/npm/v/@ikonra/wacable.svg)](https://www.npmjs.com/package/@ikonra/wacable)
 [![CI](https://github.com/iKonra/wacable/actions/workflows/ci.yml/badge.svg)](https://github.com/iKonra/wacable/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![node](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)
@@ -10,11 +10,11 @@
 **A WhatsApp Web client built to stay connected for months, and to show you exactly what it is doing.**
 
 ```bash
-npm install wacable
+npm install @ikonra/wacable
 ```
 
 ```js
-import { LineManager, textOf } from 'wacable';
+import { LineManager, textOf } from '@ikonra/wacable';
 
 const manager = new LineManager({ authRoot: './auth' });   // sessions survive restarts and crashes
 manager.on('qr', (line, qr) => console.log('scan with WhatsApp > Linked devices:', qr));
@@ -76,6 +76,7 @@ The only runtime dependencies are `ws` and `protobufjs`.
   - [Proxies](#proxies)
   - [Connection log](#connection-log)
   - [Automation: chat, waitForMessage, waitForAck](#automation-chat-waitformessage-waitforack)
+  - [Blocking and calls](#blocking-and-calls)
   - [Observability: TraceBus](#observability-tracebus)
   - [Signal sessions](#signal-sessions)
 - [Writing a transport](#writing-a-transport)
@@ -132,7 +133,7 @@ after months of running many lines at once:
 ## Install
 
 ```bash
-npm install wacable
+npm install @ikonra/wacable
 ```
 
 Optional peers, only if you use them:
@@ -149,8 +150,8 @@ Requires Node.js 20 or newer. To work on wacable itself, see
 ## Quick start
 
 ```js
-import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, TraceBus } from 'wacable';
-// CommonJS works too: const { LineManager, … } = require('wacable');
+import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, TraceBus } from '@ikonra/wacable';
+// CommonJS works too: const { LineManager, … } = require('@ikonra/wacable');
 
 const manager = new LineManager({
   authRoot: './data/auth',                         // one folder per line
@@ -273,7 +274,7 @@ resets only after the connection has been open for 90 seconds.
 ### Sessions on disk
 
 ```js
-import { useFileAuthState, createNativeTransport } from 'wacable';
+import { useFileAuthState, createNativeTransport } from '@ikonra/wacable';
 const transport = createNativeTransport();
 const { state, saveCreds, credsSource, clear } = await useFileAuthState('./auth/sales', {
   createCreds: transport.createCreds,   // a brand new identity, when there is none
@@ -372,7 +373,7 @@ Started automatically for every open line:
 ### Identity and version
 
 ```js
-import { identityForPhone } from 'wacable';
+import { identityForPhone } from '@ikonra/wacable';
 identityForPhone('5491100000000');
 // { browser: ['Mac OS', 'Chrome', '14.7.1'], country: 'AR', language: 'es' }
 ```
@@ -441,13 +442,67 @@ Every wait takes `{ timeout, signal }` (default timeout 30 s) and removes its
 listeners when it settles. Lines and the `LineManager` also emit `ack` and
 `receipt` events if you prefer to listen yourself.
 
+### Blocking and calls
+
+```js
+await line.block('5491100000000');      // phone number or JID
+await line.unblock('5491100000000');
+const blocked = await line.blocklist();  // JIDs as WhatsApp reports them (often …@lid)
+line.on('blocklist', ({ jids, type }) => { /* changed here or on another device */ });
+
+// Incoming calls: decline all of them, or decide per call.
+const sales = manager.add('ventas', { rejectCalls: (call) => call.isVideo });
+sales.on('call', (call) => {
+  // call.status: offer, ringing, accept, reject, timeout, terminate…
+  if (call.status === 'offer' && !call.rejected) sales.rejectCall(call);
+});
+```
+
+`rejectCalls` only acts on live offers, never on calls replayed from while the
+line was offline. A failed decline is reported as a `CALL_REJECT_FAILED`
+warning and the `call` event is still emitted.
+
+#### Voice calls (experimental)
+
+```bash
+npm install opusscript   # or @discordjs/opus: the Opus codec calls need
+```
+
+```js
+const call = await line.call('5491100000000');
+call.on('state', (s) => console.log(s));     // calling → ringing → connecting → active → ended
+call.on('audio', (pcm) => speaker.write(pcm)); // Int16Array, 16 kHz mono
+call.sendAudio(pcmFromMicOrTts);                // any length, cut into 60 ms frames
+await call.mute(true);
+await call.hangup();
+
+line.on('incomingCall', async (call) => {
+  await call.answer();                          // or call.reject()
+  call.on('ended', (reason) => console.log('ended:', reason));
+});
+```
+
+Calls are 1:1 audio. wacable speaks Opus and offers only 8 kHz audio, which
+steers the other phone onto Opus instead of MLow, WhatsApp's own codec. The
+whole stack is wacable's own code with no dependencies besides the codec:
+signaling, the call key over Signal, the relay connection (UDP, DTLS 1.2,
+SCTP, a WebRTC data channel), STUN allocation and end-to-end SRTP with WARP
+tags. Every layer is tested, the cryptography against meowcaller's reference
+vectors. It has not yet been tried against live WhatsApp phones, so treat it
+as experimental. A call that fails reports why in `call.endReason` and in
+`warn` events (`MEDIA_FAILED`, `CODEC_MISMATCH`, `ALLOCATE_ERROR`…).
+
+`incomingCall` only fires while you listen to it, and never for a call that
+`rejectCalls` declines. Group and video calls still arrive as plain `call`
+events.
+
 ### Observability: TraceBus
 
 Attach one `TraceBus` to a line or to the whole `LineManager` and every
 protocol node in and out lands on one timeline, with spans derived from it:
 
 ```js
-import { TraceBus } from 'wacable';
+import { TraceBus } from '@ikonra/wacable';
 const trace = new TraceBus();
 const manager = new LineManager({ authRoot: './data/auth', trace });
 
@@ -477,7 +532,7 @@ to NDJSON:
 
 ```js
 import http from 'node:http';
-import { toPrometheus, recordNdjson, readNdjson } from 'wacable';
+import { toPrometheus, recordNdjson, readNdjson } from '@ikonra/wacable';
 
 http.createServer((req, res) => res.end(toPrometheus(trace, { labels: { instance: 'bot-1' } }))).listen(9464);
 // wacable_frames_total, wacable_iq_latency_ms{xmlns,quantile}, wacable_messages_total{stage},
@@ -513,7 +568,7 @@ directly; `Line` does. It matters in four ways:
 The layer is exported as `signal` for tools and tests:
 
 ```js
-import { signal } from 'wacable';
+import { signal } from '@ikonra/wacable';
 const { pubKey, privKey } = signal.curve.generateKeyPair();
 const sig = signal.curve.calculateSignature(privKey, Buffer.from('hello'));
 signal.curve.verifySignature(pubKey, Buffer.from('hello'), sig); // true
@@ -558,6 +613,7 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 | `createProxyAgent`, `proxyLabel` | function | per-line proxy |
 | `MessageStore`, `TtlCache` | class | `getMessage` store, retry cache |
 | `signal.*` | modules | the Signal protocol layer (`SessionCipher`, `SessionBuilder`, `SessionRecord`, `curve`, …) |
+| `voip.*` | modules | the call stack: `CallController`, `VoiceCall`, `CallMedia`, `RelayMediaChannel`, `DtlsClient`, `SctpAssociation`, E2E SRTP and WARP tags, RTP/RTCP, STUN, signaling stanzas, `loadOpusCodec` |
 | `CloseReason` | enum | close classification |
 | `core.*` | modules | lower-level pieces (`close`, `backoff`, `keepalive`, `ackWatch`, `offlineDrain`, `version`, `fingerprint`) |
 
@@ -586,6 +642,7 @@ dependencies only; none of them ships in the package.
 | F3 — core rewrite with benchmarks (binary codec, Noise, socket), slimmer protobuf schema | planned |
 | F4 — the tooling: Playwright-style automation API and trace exporters (done); a WhatsApp **simulator** to test bots in CI without a phone, session record/replay, a live inspector (next) | in progress |
 | F5 — 0.2.0 on npm (done), pluggable session storage, persistent outbound queue | in progress |
+| F6 — calls: block / unblock and call events (done); `line.call()` / `incomingCall` with audio over our own DTLS + SCTP (done, experimental); live validation, MLow codec (next) | in progress |
 
 Details in [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -595,6 +652,9 @@ wacable's engine started from the protocol work of
 [WhiskeySockets/Baileys](https://github.com/WhiskeySockets/Baileys) (MIT) and
 is being rewritten module by module; see [NOTICE](NOTICE). Ideas for the
 keepalive and close handling come from [whatsmeow](https://github.com/tulir/whatsmeow).
+The call stack (`src/voip`) is ported from
+[meowcaller](https://github.com/purpshell/meowcaller) (MIT) and checked
+against its known-answer vectors.
 
 ## License
 

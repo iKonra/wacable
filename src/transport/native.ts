@@ -13,10 +13,14 @@
  *  - every node in and out can be traced (`ConnectOptions.trace`).
  */
 import { EventEmitter } from 'node:events';
-import makeWASocket, { DEFAULT_CONNECTION_CONFIG, initAuthCreds, makeCacheableSignalKeyStore, proto } from '../engine/index.js';
+import makeWASocket, {
+  DEFAULT_CONNECTION_CONFIG, encodeSignedDeviceIdentity, encodeWAMessage, generateMessageID, initAuthCreds, makeCacheableSignalKeyStore, proto,
+  unpadRandomMax16
+} from '../engine/index.js';
+import type { CallAdapter } from '../voip/calls';
 import { languageForCountry } from '../identity/fingerprint';
 import { noopLogger } from '../util/logger';
-import type { Connection, ConnStatus, Receipt, Transport, WaVersion } from './transport';
+import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, Receipt, Transport, WaVersion } from './transport';
 
 /** proto.WebMessageInfo.Status: DELIVERY_ACK = 3, READ = 4, PLAYED = 5 */
 const RECEIPT_STATUS: Record<number, Receipt['status']> = { 3: 'delivered', 4: 'read', 5: 'played' };
@@ -119,6 +123,27 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         }
       });
 
+      sock.ev.on('call', (calls: any[]) => {
+        for (const c of calls || []) {
+          if (!c || !c.id) continue;
+          conn.emit('call', {
+            id: c.id,
+            from: c.from,
+            chatId: c.chatId,
+            ...(c.callerPn ? { callerPn: c.callerPn } : {}),
+            status: c.status,
+            ...(c.isVideo != null ? { isVideo: !!c.isVideo } : {}),
+            ...(c.isGroup != null ? { isGroup: !!c.isGroup } : {}),
+            ...(c.groupJid ? { groupJid: c.groupJid } : {}),
+            offline: !!c.offline,
+            at: c.date instanceof Date ? c.date.getTime() : Date.now()
+          } satisfies CallEvent);
+        }
+      });
+      sock.ev.on('blocklist.update', ({ blocklist, type }: { blocklist: string[]; type: 'add' | 'remove' }) => {
+        conn.emit('blocklist', { jids: (blocklist || []).filter(Boolean), type } satisfies BlocklistUpdate);
+      });
+
       const ws = sock.ws as unknown as EventEmitter;
       ws.on('CB:ack,class:message', (node: BinaryNodeLike) => {
         const a = (node && node.attrs) || {};
@@ -127,6 +152,7 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
       ws.on('CB:ib,,offline_preview', () => conn.emit('offline:preview'));
       ws.on('CB:ib,,offline', () => conn.emit('offline:complete'));
       const touch = (node: BinaryNodeLike) => { if (node && node.attrs && node.attrs.offline != null) conn.emit('offline:activity'); };
+      const callAdapter = makeCallAdapter(sock as any, ws);
       for (const ev of OFFLINE_NODE_EVENTS) ws.on(ev, touch);
 
       Object.assign(conn, {
@@ -141,9 +167,73 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         read: (keys: any[]) => sock.readMessages(keys),
         requestPairingCode: (phone: string) => sock.requestPairingCode(String(phone).replace(/[^0-9]/g, '')),
         end: (reason?: Error) => { try { sock.end(reason); } catch { /* already closed */ } },
-        logout: () => sock.logout()
+        logout: () => sock.logout(),
+        updateBlock: (jid: string, action: 'block' | 'unblock') => sock.updateBlockStatus(jid, action),
+        fetchBlocklist: async () => ((await sock.fetchBlocklist()) || []).filter((j): j is string => typeof j === 'string'),
+        rejectCall: (callId: string, from: string) => sock.rejectCall(callId, from),
+        callAdapter
       });
       return conn;
+    }
+  };
+}
+
+const bareUser = (jid: string) => {
+  const [user, server] = jid.split('@');
+  return `${user.split(':')[0]}@${server}`;
+};
+
+/** Voice calls over the engine: raw call stanzas, Signal for the call key, usync for devices. */
+function makeCallAdapter(sock: any, ws: EventEmitter): CallAdapter {
+  const creds = () => sock.authState.creds;
+  return {
+    selfLid: () => creds()?.me?.lid || null,
+    async resolveLid(jid) {
+      if (jid.endsWith('@lid')) return bareUser(jid);
+      const pn = jid.includes('@') ? bareUser(jid) : `${jid.replace(/[^0-9]/g, '')}@s.whatsapp.net`;
+      const mapping = sock.signalRepository.lidMapping;
+      let lid: string | null = await mapping.getLIDForPN(pn);
+      if (!lid) {
+        await sock.getUSyncDevices([pn], false, false); // stores the PN → LID mapping it learns
+        lid = await mapping.getLIDForPN(pn);
+      }
+      if (!lid) throw Object.assign(new Error(`no LID known for ${pn} (not on WhatsApp?)`), { code: 'NO_LID' });
+      return bareUser(lid);
+    },
+    async devices(userLid) {
+      const found: Array<{ jid: string }> = await sock.getUSyncDevices([userLid], true, false);
+      return [...new Set(found.map((d) => d.jid).filter((j) => typeof j === 'string' && j.endsWith('@lid')))];
+    },
+    async encryptCallKey(deviceJid, callKey) {
+      await sock.assertSessions([deviceJid]);
+      const data = encodeWAMessage(proto.Message.fromObject({ call: { callKey: Buffer.from(callKey) } }));
+      const { type, ciphertext } = await sock.signalRepository.encryptMessage({ jid: deviceJid, data });
+      return { type, ciphertext: Buffer.from(ciphertext) };
+    },
+    async decryptCallKey(fromJid, type, ciphertext) {
+      const plain: Uint8Array = await sock.signalRepository.decryptMessage({ jid: fromJid, type, ciphertext: Buffer.from(ciphertext) });
+      const msg = proto.Message.decode(unpadRandomMax16(plain));
+      const key = msg.call && msg.call.callKey;
+      if (!key || !key.length) throw Object.assign(new Error('the offer carries no call key'), { code: 'NO_CALL_KEY' });
+      return Buffer.from(key);
+    },
+    deviceIdentity: () => (creds()?.account ? encodeSignedDeviceIdentity(creds().account, true) : null),
+    async privacyToken(userLid) {
+      try {
+        const got = await sock.authState.keys.get('tctoken', [userLid]);
+        const token = got && got[userLid] && got[userLid].token;
+        return token && token.length ? Buffer.from(token) : null;
+      } catch {
+        return null;
+      }
+    },
+    messageId: () => generateMessageID(),
+    sendNode: (node) => sock.sendNode(node),
+    onCallNode(fn) {
+      const handler = (node: any) => fn(node);
+      ws.on('CB:call', handler);
+      ws.on('CB:ack,class:call', handler);
+      return () => { ws.off('CB:call', handler); ws.off('CB:ack,class:call', handler); };
     }
   };
 }

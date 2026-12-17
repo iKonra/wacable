@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Blocking and calls
+
+- **New — blocking**: `line.block(chat)`, `line.unblock(chat)` and
+  `line.blocklist()`; a `blocklist` event when the list changes here or on
+  another device. Transports may implement the optional `updateBlock` /
+  `fetchBlocklist`; without them the line throws `NOT_SUPPORTED`.
+- **New — call events**: `line.on('call')` for offers and call state changes
+  (`CallEvent`), `line.rejectCall(call)`, and the `rejectCalls` line option
+  (`true` or a per-call function) that declines live offers automatically.
+  `LineManager` forwards `call` and `blocklist`.
+- **New — `voip.*`**: the building blocks of WhatsApp calls, ported from
+  meowcaller (MIT) and checked against its vectors: E2E SRTP keys and payload
+  cipher, WARP integrity tags, hop-by-hop SRTP, rollover counters, SRTCP,
+  RTP headers and sequencer, RTCP reports, SSRC derivation, STUN allocate /
+  ping, the `MediaPipeline`, and the signaling stanzas (offer, accept,
+  preaccept, transport, relaylatency, heartbeat, terminate, mute, reject)
+  with relay and voip-settings parsing.
+- **New — voice calls (experimental)**: `line.call(chat)` returns a
+  `VoiceCall` (`state`, `audio` and `ended` events, `sendAudio()`, `mute()`,
+  `hangup()`); `line.on('incomingCall')` delivers incoming 1:1 audio calls to
+  `answer()` or `reject()`. New `calls` line option (`codec`, `audioRates`,
+  `ringTimeoutMs`). `LineManager` forwards `incomingCall`.
+- **New — own relay transport**: `DtlsClient` (DTLS 1.2: ECDHE X25519 / P-256,
+  AES-GCM, extended master secret, client certificate, cookie exchange,
+  fragment reassembly, retransmission), `SctpAssociation` (handshake in both
+  roles, fragmentation, SACK with gap blocks, partial reliability with
+  FORWARD-TSN) and `RelayMediaChannel` on top. No new runtime dependencies.
+- Opus comes from an optional peer dependency (`opusscript` or
+  `@discordjs/opus`), loaded when a call starts; `calls.codec` takes your own.
+- Tested end to end in memory (two media sessions through a fake relay, the
+  signaling against a fake connection) and, on Linux and macOS, the DTLS
+  client against OpenSSL's `s_server`. Not yet tried against live phones.
+
 ### Inbound journal
 
 - **Fixed — overlapping deploys lost messages**: two processes sharing the
@@ -50,6 +83,10 @@
 
 ## 0.2.0 — 2026-12-16
 
+- **Package name**: published on npm as `@ikonra/wacable` (npm rejects the
+  unscoped `wacable` as too similar to `tapable`). Install with
+  `npm install @ikonra/wacable` and import from `'@ikonra/wacable'`.
+
 First release on npm.
 
 ### Audit fixes
@@ -81,7 +118,7 @@ First release on npm.
 - Docs: the README now says precisely which code is wacable's and which is
   derived from Baileys (the engine, including group sender keys).
 
-wacable becomes its own WhatsApp Web client. `npm install wacable` is all it
+wacable becomes its own WhatsApp Web client. `npm install @ikonra/wacable` is all it
 takes: no external protocol library to install first.
 
 - **Bundled engine** (`src/engine`, derived from Baileys 7.0.1, MIT): the
