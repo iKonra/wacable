@@ -330,6 +330,8 @@ export const makeChatsSocket = (config) => {
                 }
             ]
         });
+        // the server notifies the account's other devices, not the one that made the change
+        ev.emit('blocklist.update', { blocklist: [lid], type: action === 'block' ? 'add' : 'remove' });
     };
     const getBusinessProfile = async (jid) => {
         const results = await query({

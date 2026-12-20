@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 — 2026-12-20
+
+- **Fixed — `blocklist` event**: it now also fires for `line.block()` and
+  `line.unblock()` made from this line, once the server confirms. Before, only
+  changes the server notified about were reported.
+
 ## 0.3.0 — 2026-12-20
 
 - **Fixed — the process could exit instead of reconnecting**: the reconnect
