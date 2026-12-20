@@ -1516,6 +1516,13 @@ export const makeMessagesRecvSocket = (config) => {
                 // WA Web prevents this client-side (disables the compose bar).
                 // No retry — retrying counts as another "reach out" and worsens the restriction.
                 logger.warn({ msgId: attrs.id, from: attrs.from }, 'error 463: account restricted or missing tctoken for contact');
+                // only the server knows which of the two it is, and until when
+                if (!inFlightTimelockQuery) {
+                    inFlightTimelockQuery = true;
+                    void fetchAccountReachoutTimelock()
+                        .catch(err => logger.warn({ err }, 'failed to fetch reachout timelock'))
+                        .finally(() => { inFlightTimelockQuery = false; });
+                }
                 const ackFrom = attrs.from;
                 if (ackFrom && !inFlight463Recoveries.has(ackFrom)) {
                     inFlight463Recoveries.add(ackFrom);
@@ -1545,11 +1552,6 @@ export const makeMessagesRecvSocket = (config) => {
             }
             else if (attrs.error === SERVER_ERROR_CODES.SmaxInvalid) {
                 logger.warn({ msgId: attrs.id, from: attrs.from }, 'smax-invalid (479): stanza rejected by server — likely stale device session or malformed addressing');
-            }
-            else if (isReachoutTimelocked) {
-                // user is temporarily restricted, fetch current restriction details
-                await fetchAccountReachoutTimelock().catch(err => logger.warn({ err }, 'failed to fetch reachout timelock'));
-                logger.warn({ attrs }, 'received error in ack');
             }
             else {
                 logger.warn({ attrs }, 'received error in ack');
@@ -1664,6 +1666,8 @@ export const makeMessagesRecvSocket = (config) => {
     let lastTcTokenPruneTs = 0;
     /** dedupe in-flight 463 recovery token issuance by target JID */
     const inFlight463Recoveries = new Set();
+    /** one restriction query at a time, however many sends were rejected */
+    let inFlightTimelockQuery = false;
     ev.on('connection.update', ({ isOnline, connection }) => {
         if (typeof isOnline !== 'undefined') {
             sendActiveReceipts = isOnline;

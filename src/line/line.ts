@@ -14,6 +14,7 @@
  *   'held'       ({ reason, until })               not reconnecting for a while
  *   'logged_out' ({ cause, verified })
  *   'banned'     (info)
+ *   'restricted' ({ active, until?, reason? })     WhatsApp restricted the account, or said it is not
  *   'warn'       ({ code, ...details })            keepalive failures, deaf socket, offline drain
  *   'call'       (CallEvent)                       call offers and state changes, as the server reports them
  *   'incomingCall' (VoiceCall)                     an incoming 1:1 voice call you can answer()
@@ -35,9 +36,10 @@ import { createProxyAgent, proxyLabel } from '../net/proxy-agent';
 import { MessageStore } from '../store/message-store';
 import { NaturalnessError, type NaturalnessChecker } from '../send/naturalness';
 import type { SendGuard, SendCheckContext } from '../send/send-guard';
+import { GuardStore, GUARD_FILE } from '../send/guard-store';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
-import { assertTransport, toJid, type BlocklistUpdate, type CallEvent, type Connection, type MessageKey, type MessagesUpsert, type Receipt, type Transport, type WaMessage } from '../transport/transport';
+import { assertTransport, toJid, type BlocklistUpdate, type CallEvent, type Connection, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type Transport, type WaMessage } from '../transport/transport';
 import { AckTracker, Chat, matches, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
@@ -82,6 +84,11 @@ export interface LineOptions {
   connLog?: ConnectionLog | null;
   journal?: InboundJournal | null;
   sendGuard?: SendGuard | null;
+  /**
+   * Keep this line's send limits (daily cap, unanswered counters, restriction)
+   * in `<authDir>/send-guard.json` across restarts. Default true.
+   */
+  persistSendGuard?: boolean;
   naturalness?: NaturalnessChecker | null;
   /** records every protocol node and derived spans (see TraceBus) */
   trace?: TraceBus | null;
@@ -152,6 +159,8 @@ export interface LineEvents {
   call: [call: CallEvent & { rejected?: boolean }];
   /** someone was blocked or unblocked (here or on another device) */
   blocklist: [update: BlocklistUpdate];
+  /** WhatsApp restricted the account (no new chats), changed or lifted it, or answered after a 463 that it is not restricted */
+  restricted: [update: RestrictionUpdate];
   /** an incoming 1:1 voice call: `answer()`, `reject()`, listen for `audio` (only emitted while someone listens) */
   incomingCall: [call: VoiceCall];
 }
@@ -201,10 +210,12 @@ export class Line extends EventEmitter<LineEvents> {
   private _ack: AckWatch | null = null;
   private _drain: OfflineDrain | null = null;
   private _ownIds = new Set<string>();
+  private _guardStore: GuardStore | null = null;
+  private _restriction: RestrictionUpdate | null = null;
 
   constructor({
     id, transport, authDir, phone = null, proxy = null, logger = noopLogger,
-    versionStore = null, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null,
+    versionStore = null, connLog = null, journal = null, sendGuard = null, persistSendGuard = true, naturalness = null, trace = null,
     clearAuthOnLogout = true, replayMinAgeMs = 30000, rejectCalls = false, calls = {}
   }: LineOptions) {
     super();
@@ -228,6 +239,10 @@ export class Line extends EventEmitter<LineEvents> {
     this.callOptions = calls;
     this._stable = new StableTimer({ onStable: () => { this.attempts = 0; } });
     this._meta = this._readMeta();
+    if (sendGuard && persistSendGuard) {
+      this._guardStore = new GuardStore({ file: path.join(authDir, GUARD_FILE), lineId: this.id, guard: sendGuard, logger });
+      this._guardStore.load();
+    }
   }
 
   // ---- metadata kept next to the session (linkedAt, phone) ----
@@ -326,6 +341,7 @@ export class Line extends EventEmitter<LineEvents> {
       if (id) this.acks.note(id, error ? null : 'server_ack', error);
       if (error) {
         if (this.sendGuard) this.sendGuard.noteServerRejection(this.id, error);
+        this._guardStore?.touch();
         this.emit('rejected', { id, code: error });
       }
       this.emit('ack', error ? { id, error } : { id });
@@ -340,6 +356,7 @@ export class Line extends EventEmitter<LineEvents> {
     conn.on('blocklist', live((update: BlocklistUpdate) => {
       if (update && Array.isArray(update.jids) && update.jids.length) this.emit('blocklist', update);
     }));
+    conn.on('restriction', live((update: RestrictionUpdate) => this._onRestriction(update)));
     conn.on('offline:preview', live(() => this._drain && this._drain.preview()));
     conn.on('offline:activity', live(() => this._drain && this._drain.activity()));
     conn.on('offline:complete', live(() => this._drain && this._drain.complete()));
@@ -434,7 +451,10 @@ export class Line extends EventEmitter<LineEvents> {
           break;
         }
         this._setState('logged_out');
-        if (this.clearAuthOnLogout && this._auth) await this._auth.clear().catch(() => {});
+        if (this.clearAuthOnLogout && this._auth) {
+          await this._guardStore?.discard();
+          await this._auth.clear().catch(() => {});
+        }
         this._meta = {};
         this.emit('logged_out', { cause: logoutCause(info), verified: verdict.verified });
         break;
@@ -462,6 +482,19 @@ export class Line extends EventEmitter<LineEvents> {
     this.emit('close', { reason, info, retryInMs });
   }
 
+  private _onRestriction(update: RestrictionUpdate): void {
+    if (!update) return;
+    if (this.sendGuard) {
+      this.sendGuard.setRestriction(this.id, update);
+      this._guardStore?.touch();
+      void this._guardStore?.flush(); // worth not losing in a crash
+    }
+    const prev = this._restriction;
+    this._restriction = update;
+    if (prev && prev.active === update.active && prev.until === update.until && prev.reason === update.reason) return;
+    this.emit('restricted', update);
+  }
+
   private _onMessages(up: MessagesUpsert): void {
     this.emit('messages', up);
     const live = up && up.type === 'notify';
@@ -473,11 +506,13 @@ export class Line extends EventEmitter<LineEvents> {
         // Sent from the phone or another client: counts for the line's caps too.
         if (live && this.sendGuard && !this._ownIds.has(msg.key.id || '')) {
           this.sendGuard.recordSend({ lineId: this.id, chat, kind: kindOf(msg.message), external: true });
+          this._guardStore?.touch();
         }
         continue;
       }
       if (!live) continue;
       if (this.sendGuard) this.sendGuard.recordIncoming(this.id, chat);
+      this._guardStore?.touch();
       if (this.naturalness) this.naturalness.recordIncoming(this.id, chat);
       if (this.journal) this.journal.add(this.id, msg);
       this.emit('message', msg, { replay: false, done: (part) => this.journal && this.journal.done(this.id, msg.key.id, part) });
@@ -543,6 +578,7 @@ export class Line extends EventEmitter<LineEvents> {
       }
       if (msg) this.messageStore.put(msg);
       if (this.sendGuard) this.sendGuard.recordSend({ lineId: this.id, chat: jid, text, kind });
+      this._guardStore?.touch();
       if (this.naturalness) this.naturalness.record({ lineId: this.id, chat: jid, kind, text });
       return msg;
     };
@@ -726,6 +762,7 @@ export class Line extends EventEmitter<LineEvents> {
     const conn = this._conn;
     this._conn = null;
     if (conn) conn.end();
+    await this._guardStore?.flush();
   }
 
   /** Unlinks the device and deletes the session. */
@@ -736,6 +773,7 @@ export class Line extends EventEmitter<LineEvents> {
     this._gen++;
     this._teardown();
     this._conn = null;
+    await this._guardStore?.discard();
     if (this._auth) await this._auth.clear().catch(() => {});
     this._meta = {};
     this._setState('logged_out');

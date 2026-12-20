@@ -122,6 +122,16 @@ export interface BlocklistUpdate {
   type: 'add' | 'remove';
 }
 
+/** What WhatsApp says about restrictions on this account (it may not start new chats). */
+export interface RestrictionUpdate {
+  /** false: the account is not restricted, or no longer is */
+  active: boolean;
+  /** ms since epoch when it ends, if the server said so */
+  until?: number;
+  /** the server's enforcement type ('DEFAULT', 'BIZ_QUALITY', 'WEB_COMPANION_ONLY'…) */
+  reason?: string;
+}
+
 /**
  * A live connection. Events:
  *   'qr' (qr: string)                       pairing QR
@@ -134,6 +144,7 @@ export interface BlocklistUpdate {
  *   'offline:preview' | 'offline:activity' | 'offline:complete'
  *   'call' (CallEvent)                      incoming call offer or call state change
  *   'blocklist' (BlocklistUpdate)           block list changed
+ *   'restriction' (RestrictionUpdate)       account restriction set, lifted or looked up
  */
 export interface Connection extends EventEmitter {
   status(): ConnStatus;

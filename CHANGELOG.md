@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.5 — 2026-12-20
+
+- **Fixed — restrictions (463)**: the query that asks WhatsApp whether the
+  account is restricted sat in a branch that could never run, and what the
+  server announced was dropped. A 463 now triggers the query, and `SendGuard`
+  follows the answer: the exact end of the restriction, or no restriction at
+  all when the 463 was only a missing token. Without an answer it still
+  assumes 1 h.
+- **New — `restricted` event** on `Line` and `LineManager`:
+  `{ active, until, reason }`. `LINE_RESTRICTED` errors now carry `retryInMs`.
+  Transports may emit `restriction` (`RestrictionUpdate`).
+- **New — send limits survive restarts**: each line keeps its `SendGuard`
+  state in `send-guard.json` in its session folder. `persistSendGuard: false`
+  turns it off. New `SendGuard.setRestriction()` and `has()`; `snapshot()`
+  takes an optional line id.
+
 ## 0.3.1 — 2026-12-20
 
 - **Fixed — `blocklist` event**: it now also fires for `line.block()` and

@@ -1,6 +1,6 @@
 {
   "name": "@ikonra/wacable",
-  "version": "0.3.1",
+  "version": "0.3.5",
   "description": "WhatsApp Web client for Node.js with its own protocol engine and Signal encryption (MIT, TypeScript): crash-safe sessions, smart reconnects, multi-line management, inbound journal, human-paced sending and protocol-level tracing.",
   "license": "MIT",
   "author": "conrado denapoli",

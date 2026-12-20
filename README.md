@@ -235,7 +235,7 @@ stopped           (stop() was called; the session is kept)
 ```
 
 Events: `state`, `qr`, `open`, `close`, `message`, `messages`, `rejected`,
-`held`, `logged_out`, `banned`, `warn`. The `LineManager` re-emits all of them
+`held`, `logged_out`, `banned`, `restricted`, `warn`. The `LineManager` re-emits all of them
 with the line as the first argument.
 
 ```js
@@ -344,13 +344,30 @@ SendGuard rules (all limits configurable via `new SendGuard({ limits })`):
 | `UNANSWERED` | 8 messages in a row without a reply |
 | `BROADCAST` | same long text to 15 chats, or same file to 10, within 10 min |
 | `LINE_PACED` | past the daily cap (700; 250 → 500 during the first 4 days after pairing) the line keeps answering, one message every 5-15 s |
-| `LINE_RESTRICTED` | after a 463 rejection: only chats active in the last 24 h, reduced caps for 1 h |
+| `LINE_RESTRICTED` | WhatsApp restricted the account: only chats active in the last 24 h and reduced caps, until the end WhatsApp reports (1 h if it does not say) |
 | `LINE_COOLDOWN` | 3 server rejections in 10 min pause the line for 15 min |
 
 Sends are serialized per line with a random 1.2-3.5 s gap, and "typing…" /
 "recording…" is shown for a time proportional to the message. Messages sent
-from the phone count too. `snapshot()` / `restore()` persist the counters that
-matter across restarts.
+from the phone count too.
+
+A 463 rejection can mean a restricted account or just a missing token for that
+contact, so the line asks WhatsApp which one it is. The answer, and any
+restriction WhatsApp announces on its own, arrives as `restricted`:
+
+```js
+line.on('restricted', ({ active, until, reason }) => {
+  // active: true  → no new chats until `until` (ms since epoch, when known)
+  // active: false → lifted, or the 463 was not a restriction
+});
+```
+
+The daily cap, the unanswered counters and the restriction survive restarts:
+each line keeps them in `send-guard.json` inside its session folder, written at
+most every 5 s and on `stop()`. The file holds chat ids, like the rest of the
+folder, and is deleted with the session. Turn it off with
+`persistSendGuard: false`, and use `sendGuard.snapshot()` / `restore()` to keep
+the state somewhere else.
 
 `NaturalnessChecker` returns `warn` (blocks) and `tip` (informational) warnings:
 `ALL_CAPS`, `SHORTENER`, `MANY_LINKS`, `SAME_AS_LAST`, `STICKER_RUN`,

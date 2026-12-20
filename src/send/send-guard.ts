@@ -15,7 +15,8 @@
  *  - Warm-up: no sending right after connecting (longer after a new QR).
  *  - New-link ramp: lower caps the first days after pairing.
  *  - Server rejections: a restriction code (463) puts the line in reduced
- *    mode; several rejections in a row pause it. Insisting after a rejection
+ *    mode, for as long as the server says once it answers (`setRestriction`);
+ *    several rejections in a row pause it. Insisting after a rejection
  *    is what turns a warning into a ban.
  *  - Past the daily cap the line keeps answering, one message every few
  *    seconds, so nobody is left waiting (`LINE_PACED` with `retryInMs`).
@@ -23,8 +24,9 @@
  * Blocks that lift by themselves carry `retryInMs`, so callers can queue the
  * message and send it later automatically.
  *
- * State lives in memory; `snapshot()` / `restore()` let you persist what
- * lasts hours or days (daily cap, ramp, unanswered counters, restrictions).
+ * What lasts hours or days (daily cap, unanswered counters, restrictions) is
+ * kept by each Line next to its session (guard-store.ts). `snapshot()` /
+ * `restore()` are there to keep it somewhere else.
  */
 import crypto from 'node:crypto';
 
@@ -254,7 +256,8 @@ export class SendGuard {
 
     const lim = this.effectiveLimits({ ...ctx, now });
     if (lim.restricted && ctx.lastDirection !== 'in' && now - lastIn > L.restrictedReplyWindowMs) {
-      throw new SendBlockedError('LINE_RESTRICTED', 'WhatsApp restricted this line; only contacts who wrote in the last 24 h can be answered.');
+      const until = Math.max(Number(ctx.restrictedUntil) || 0, s.restrictedUntil);
+      throw new SendBlockedError('LINE_RESTRICTED', 'WhatsApp restricted this line; only contacts who wrote in the last 24 h can be answered.', until - now);
     }
     if (ctx.text !== undefined && String(ctx.text).length > L.maxTextLength) throw new SendBlockedError('TOO_LONG', 'The message is too long; split it.');
 
@@ -347,6 +350,21 @@ export class SendGuard {
     return { restricted: s.restrictedUntil > now, cooldown: s.cooldownUntil > now };
   }
 
+  /**
+   * What the server says about the restriction. It replaces the hold assumed
+   * after a 463: the exact end when active, nothing when the account is not
+   * restricted (a 463 may only mean a missing token for that contact).
+   */
+  setRestriction(lineId: string, { active, until }: { active: boolean; until?: number }, now = Date.now()): number {
+    const s = this._state(lineId);
+    const end = until !== undefined && Number.isFinite(until) ? until : now + this.limits.restrictedHoldMs;
+    s.restrictedUntil = active && end > now ? end : 0;
+    return s.restrictedUntil;
+  }
+
+  /** Is there any state for this line yet? */
+  has(lineId: string): boolean { return this._lines.has(lineId); }
+
   /** Until when (ms) the line is restricted or paused. 0 = normal. */
   restrictedUntil(lineId: string, now = Date.now()): number {
     const s = this._lines.get(lineId);
@@ -370,10 +388,11 @@ export class SendGuard {
 
   typingDurationMs(kind: string, text?: string | null): number { return typingDurationMs(kind, text, this._random); }
 
-  /** Serializable state worth surviving a restart. */
-  snapshot(now = Date.now()): SendGuardSnapshot {
+  /** Serializable state worth surviving a restart (of one line, if given). */
+  snapshot(now = Date.now(), only?: string): SendGuardSnapshot {
     const lines: SendGuardSnapshot['lines'] = {};
     for (const [lineId, s] of this._lines) {
+      if (only !== undefined && lineId !== only) continue;
       prune(s.sends, now - DAY);
       lines[lineId] = {
         sends: s.sends.slice(),

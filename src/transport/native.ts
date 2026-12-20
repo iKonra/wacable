@@ -20,7 +20,7 @@ import makeWASocket, {
 import type { CallAdapter } from '../voip/calls';
 import { languageForCountry } from '../identity/fingerprint';
 import { noopLogger } from '../util/logger';
-import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, Receipt, Transport, WaVersion } from './transport';
+import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, Receipt, RestrictionUpdate, Transport, WaVersion } from './transport';
 
 /** proto.WebMessageInfo.Status: DELIVERY_ACK = 3, READ = 4, PLAYED = 5 */
 const RECEIPT_STATUS: Record<number, Receipt['status']> = { 3: 'delivered', 4: 'read', 5: 'played' };
@@ -28,6 +28,17 @@ const RECEIPT_STATUS: Record<number, Receipt['status']> = { 3: 'delivered', 4: '
 const OFFLINE_NODE_EVENTS = ['CB:message', 'CB:receipt', 'CB:notification', 'CB:call'] as const;
 
 type BinaryNodeLike = { tag: string; attrs: Record<string, string>; content?: unknown };
+
+/** The engine's restriction state, in the transport's terms. */
+export function toRestriction(lock: { isActive?: boolean; timeEnforcementEnds?: Date; enforcementType?: string }): RestrictionUpdate {
+  if (!lock.isActive) return { active: false };
+  const until = lock.timeEnforcementEnds instanceof Date ? lock.timeEnforcementEnds.getTime() : NaN;
+  return {
+    active: true,
+    ...(until > 0 ? { until } : {}),
+    ...(lock.enforcementType ? { reason: String(lock.enforcementType) } : {})
+  };
+}
 
 let languagePatched = false;
 
@@ -94,7 +105,8 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
       } as any);
 
       sock.ev.on('creds.update', () => conn.emit('creds'));
-      sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+      sock.ev.on('connection.update', ({ connection, lastDisconnect, qr, reachoutTimeLock }) => {
+        if (reachoutTimeLock) conn.emit('restriction', toRestriction(reachoutTimeLock));
         if (qr) conn.emit('qr', qr);
         if (connection === 'open') {
           status = 'open';
