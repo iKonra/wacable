@@ -464,15 +464,12 @@ warning and the `call` event is still emitted.
 
 #### Voice calls (experimental)
 
-```bash
-npm install opusscript   # or @discordjs/opus: the Opus codec calls need
-```
-
 ```js
 const call = await line.call('5491100000000');
-call.on('state', (s) => console.log(s));     // calling → ringing → connecting → active → ended
+call.on('state', (s) => {                     // calling → ringing → connecting → active → ended
+  if (s === 'active') call.sendAudio(pcmFromMicOrTts); // any length, cut into 60 ms frames
+});
 call.on('audio', (pcm) => speaker.write(pcm)); // Int16Array, 16 kHz mono
-call.sendAudio(pcmFromMicOrTts);                // any length, cut into 60 ms frames
 await call.mute(true);
 await call.hangup();
 
@@ -482,14 +479,19 @@ line.on('incomingCall', async (call) => {
 });
 ```
 
-Calls are 1:1 audio. wacable speaks Opus and offers only 8 kHz audio, which
-steers the other phone onto Opus instead of MLow, WhatsApp's own codec. The
-whole stack is wacable's own code with no dependencies besides the codec:
-signaling, the call key over Signal, the relay connection (UDP, DTLS 1.2,
-SCTP, a WebRTC data channel), STUN allocation and end-to-end SRTP with WARP
-tags. Every layer is tested, the cryptography against meowcaller's reference
-vectors. It has not yet been tried against live WhatsApp phones, so treat it
-as experimental. A call that fails reports why in `call.endReason` and in
+Calls are 1:1 audio and need nothing else installed. The whole stack is
+TypeScript inside wacable: signaling, the call key over Signal, the relay
+connection (UDP, DTLS 1.2, SCTP, a WebRTC data channel), STUN allocation,
+end-to-end SRTP with WARP tags, SRTCP reports and MLow, WhatsApp's own voice
+codec. The cryptography and the codec's decoder are tested against
+meowcaller's reference vectors and audio captured from real phones. Both
+answering and placing calls have worked with real phones, in a handful of
+calls so far, so treat it as experimental. Encoding takes a few milliseconds
+of CPU per 60 ms of audio and call.
+
+For plain Opus instead, install `opusscript` or `@discordjs/opus` and pass
+`calls: { codec: () => voip.loadOpusCodec(), audioRates: ['8000'] }`; phones may
+refuse it. A call that fails reports why in `call.endReason` and in
 `warn` events (`MEDIA_FAILED`, `CODEC_MISMATCH`, `ALLOCATE_ERROR`…).
 
 `incomingCall` only fires while you listen to it, and never for a call that
@@ -613,7 +615,7 @@ in-memory transport ([`test/helpers.ts`](test/helpers.ts)) you can copy.
 | `createProxyAgent`, `proxyLabel` | function | per-line proxy |
 | `MessageStore`, `TtlCache` | class | `getMessage` store, retry cache |
 | `signal.*` | modules | the Signal protocol layer (`SessionCipher`, `SessionBuilder`, `SessionRecord`, `curve`, …) |
-| `voip.*` | modules | the call stack: `CallController`, `VoiceCall`, `CallMedia`, `RelayMediaChannel`, `DtlsClient`, `SctpAssociation`, E2E SRTP and WARP tags, RTP/RTCP, STUN, signaling stanzas, `loadOpusCodec` |
+| `voip.*` | modules | the call stack: `CallController`, `VoiceCall`, `CallMedia`, `RelayMediaChannel`, `DtlsClient`, `SctpAssociation`, E2E SRTP and WARP tags, RTP/RTCP, STUN, signaling stanzas, `MlowEncoder` / `MlowDecoder`, `loadOpusCodec` |
 | `CloseReason` | enum | close classification |
 | `core.*` | modules | lower-level pieces (`close`, `backoff`, `keepalive`, `ackWatch`, `offlineDrain`, `version`, `fingerprint`) |
 
@@ -641,8 +643,8 @@ dependencies only; none of them ships in the package.
 | F2 — own Signal implementation (MIT) | done |
 | F3 — core rewrite with benchmarks (binary codec, Noise, socket), slimmer protobuf schema | planned |
 | F4 — the tooling: Playwright-style automation API and trace exporters (done); a WhatsApp **simulator** to test bots in CI without a phone, session record/replay, a live inspector (next) | in progress |
-| F5 — 0.2.0 on npm (done), pluggable session storage, persistent outbound queue | in progress |
-| F6 — calls: block / unblock and call events (done); `line.call()` / `incomingCall` with audio over our own DTLS + SCTP (done, experimental); live validation, MLow codec (next) | in progress |
+| F5 — on npm since 0.2.0 (done), pluggable session storage, persistent outbound queue | in progress |
+| F6 — calls: block / unblock and call events (done); `line.call()` / `incomingCall` with audio over our own DTLS + SCTP and MLow codec, first live calls (done, experimental); wider live validation (next) | in progress |
 
 Details in [docs/ROADMAP.md](docs/ROADMAP.md).
 

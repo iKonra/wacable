@@ -1,13 +1,15 @@
 /**
- * Audio codecs for calls. WhatsApp's default is MLow (Meta's own codec);
- * wacable speaks RFC 6716 Opus and steers the peer onto it by offering only
- * 8 kHz audio. Opus comes from an optional package, loaded on first use:
+ * Audio codecs for calls. The default is MLow, WhatsApp's own codec, in plain
+ * TypeScript (see mlow/). Plain Opus is available for peers that accept 8 kHz
+ * audio; it comes from an optional package, loaded on first use:
  *
  *   npm install opusscript        # WebAssembly, no build step
  *   npm install @discordjs/opus   # native, faster
  *
  * PCM everywhere is 16 kHz mono signed 16-bit, in 60 ms frames (960 samples).
  */
+import { MlowDecoder } from './mlow/decoder';
+import { MlowEncoder } from './mlow/encoder';
 
 export const AUDIO_SAMPLE_RATE = 16_000;
 export const AUDIO_FRAME_MS = 60;
@@ -28,6 +30,23 @@ export class CodecUnavailableError extends Error {
     super(message);
     this.name = 'CodecUnavailableError';
   }
+}
+
+/** A new MLow codec instance (each call needs its own: the codec keeps state). */
+export function createMlowCodec(): AudioCodec {
+  const encoder = new MlowEncoder();
+  const decoder = new MlowDecoder();
+  return {
+    name: 'mlow',
+    encode: (pcm) => encoder.encode(Float32Array.from(pcm, (s) => s / 32768)),
+    decode: (payload) => {
+      const before = decoder.unsupported;
+      const pcm = Int16Array.from(decoder.decode(payload), (s) => Math.max(-32768, Math.min(32767, Math.round(s * 32768))));
+      // Say so once; later frames of the same kind just play as silence.
+      if (!before && decoder.unsupported) throw new Error(`the peer sends audio MLow cannot decode here (first byte 0x${payload[0].toString(16)})`);
+      return pcm;
+    }
+  };
 }
 
 const toBuffer = (pcm: Int16Array) => Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
@@ -72,5 +91,5 @@ export async function loadOpusCodec(bitrate = 24_000): Promise<AudioCodec> {
       close: () => { try { enc.delete(); } catch { /* already freed */ } }
     };
   }
-  throw new CodecUnavailableError('calls need an Opus codec: run `npm install opusscript` (or @discordjs/opus)');
+  throw new CodecUnavailableError('no Opus codec installed: run `npm install opusscript` (or @discordjs/opus)');
 }

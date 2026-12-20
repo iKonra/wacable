@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-20
+
+- **Fixed — the process could exit instead of reconnecting**: the reconnect
+  timer was unref'd, so a program with nothing else running ended right after
+  scanning the QR (the server closes with 515 once paired) or after any drop.
+  A pending reconnect now keeps the process alive until `stop()`.
 
 ### Blocking and calls
 
@@ -29,11 +34,23 @@
   fragment reassembly, retransmission), `SctpAssociation` (handshake in both
   roles, fragmentation, SACK with gap blocks, partial reliability with
   FORWARD-TSN) and `RelayMediaChannel` on top. No new runtime dependencies.
-- Opus comes from an optional peer dependency (`opusscript` or
-  `@discordjs/opus`), loaded when a call starts; `calls.codec` takes your own.
+- **New — MLow**: WhatsApp's voice codec in plain TypeScript, the default for
+  calls (16 kHz, nothing to install). The decoder is ported from meowcaller
+  (MIT) and matches its reference vectors; the encoder's bitstream is checked
+  byte for byte against real frames, its analysis is wacable's own. Also
+  exported as `voip.MlowEncoder` / `voip.MlowDecoder`. Plain Opus stays
+  available through `voip.loadOpusCodec()` and an optional peer dependency
+  (`opusscript` or `@discordjs/opus`).
+- **New — call upkeep**: the media session answers the relay's STUN consent
+  checks, sends SRTCP reports every 1.5 s with loss and jitter, and drops
+  audio that arrives late. `call.stats()` counts all of it.
+- Placing a call tells the callee's other devices to stop ringing once one
+  answers or declines, survives one busy or keyless device, and announces the
+  microphone state.
 - Tested end to end in memory (two media sessions through a fake relay, the
   signaling against a fake connection) and, on Linux and macOS, the DTLS
-  client against OpenSSL's `s_server`. Not yet tried against live phones.
+  client against OpenSSL's `s_server`. Answering and
+  placing a call have both worked live with real phones.
 
 ### Inbound journal
 

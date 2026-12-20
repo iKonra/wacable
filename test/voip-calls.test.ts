@@ -113,6 +113,69 @@ test('media session: allocate, ping, audio both ways with real SRTP; tampered pa
   assert.ok(relay.clients.every((c) => c.closed));
 });
 
+test('media session: MLow audio, consent checks answered, SRTCP reports both ways, late packets dropped', async () => {
+  const relay = new FakeRelay();
+  const callId = voip.newCallId();
+  const callKey = Buffer.alloc(32, 7);
+  const base = { callId, callKey, relay: relayData(), connect: relay.connect };
+  const alice = await voip.CallMedia.start({ ...base, selfJid: ALICE, peerJid: BOB, inbound: false, codec: voip.createMlowCodec() });
+  const bob = await voip.CallMedia.start({ ...base, selfJid: BOB, peerJid: ALICE, inbound: true, codec: voip.createMlowCodec() });
+  const [toAlice, toBob] = relay.clients;
+
+  const sent: Buffer[] = [];
+  const bridge = relay.fromClient.bind(relay);
+  relay.fromClient = (src, p) => { if (src === toAlice) sent.push(p); bridge(src, p); };
+  const heard: Int16Array[] = [];
+  bob.on('audio', (pcm: Int16Array) => heard.push(pcm));
+  alice.pushAudio(Int16Array.from({ length: 16000 }, (_, i) => Math.round(8000 * Math.sin((2 * Math.PI * 440 * i) / 16000))));
+  const level = (f: Int16Array) => Math.sqrt(f.reduce((s, v) => s + v * v, 0) / f.length);
+  await until(() => heard.filter((f) => level(f) > 4000).length >= 3);
+
+  const tx = Buffer.from('abcdefghijkl');
+  const before = sent.length;
+  toAlice.emit('packet', voip.encodeStunRequest(voip.STUN_MSG.bindingRequest, tx, Buffer.alloc(0), null));
+  const answer = sent.slice(before).find((p) => voip.stunMessageType(p) === voip.STUN_MSG.bindingSuccess)!;
+  assert.deepEqual(answer, voip.encodeStunRequest(voip.STUN_MSG.bindingSuccess, tx, Buffer.alloc(0), Buffer.from('relay-key'), true));
+  assert.equal(alice.stats().bindingRequests, 1);
+
+  const audio = sent.filter((p) => voip.classifyRelayPacket(p) === 'rtp');
+  const decoded = bob.stats().audioFramesDecoded;
+  toBob.emit('packet', audio[audio.length - 2]);
+  assert.deepEqual([bob.stats().late, bob.stats().audioFramesDecoded], [1, decoded]);
+
+  await until(() => alice.stats().reportsReceived >= 1 && bob.stats().reportsReceived >= 1, 4000);
+  alice.close();
+  bob.close();
+});
+
+test('call report: layout, loss, jitter and round-trip fields', () => {
+  const r = new voip.ReceptionStats(16000);
+  assert.equal(r.report(0), null);
+  [65534, 65535, 1, 2].forEach((seq, i) => r.observe(9, seq, (i + (i > 1 ? 1 : 0)) * 960, 1000 + (i + (i > 1 ? 1 : 0)) * 60));
+  assert.deepEqual([r.isLate(9, 1), r.isLate(9, 2), r.isLate(9, 3), r.isLate(8, 1)], [true, true, false, false]);
+  r.observeSenderReport(9, 0x12345678, 2000);
+  const report = r.report(3000)!;
+  assert.deepEqual(report, {
+    ssrc: 9, fractionLost: 51, cumulativeLost: 1, extendedHighestSequence: 65538, jitter: 0, lastSenderReport: 0x12345678, delaySinceLastSenderReport: 65536
+  });
+  assert.equal(r.report(3000)!.fractionLost, 0, 'loss is per interval');
+  r.observe(9, 40000, 0, 5000);
+  assert.equal(r.report(5000)!.extendedHighestSequence, 40000, 'a restarted stream starts over');
+
+  const cname = voip.whatsappRtcpCname(Buffer.from('0123456789ab', 'hex'));
+  assert.equal(cname, '01234@pj56789a.org');
+  const stats = { packetsSent: 5, octetsSent: 500, rtpTimestamp: 4800 };
+  const b = voip.buildCallReport(0x01020304, stats, 1_700_000_000_500, cname, report);
+  assert.equal(b.length, 76 + 32);
+  assert.deepEqual([b[0], b[1], b.readUInt16BE(2)], [0x81, 200, 18]);
+  assert.deepEqual([b[76], b[77], b.readUInt16BE(78)], [0x81, 202, 7]);
+  assert.equal(b.subarray(86, 104).toString(), cname);
+  assert.equal(voip.parseSenderReport(b)!.ssrc, 0x01020304);
+  assert.equal(voip.parseSenderReport(b)!.compactNtp, (((b.readUInt32BE(8) << 16) >>> 0) + (b.readUInt32BE(12) >>> 16)) >>> 0);
+  assert.equal(voip.buildCallReport(1, stats, 0, cname, null).length, 28 + 32);
+  assert.equal(voip.parseSenderReport(b.subarray(0, 20)), null);
+});
+
 test('media session refuses relay data without a token or key', async () => {
   const base = { callId: 'X', callKey: Buffer.alloc(32), selfJid: ALICE, peerJid: BOB, inbound: false, codec: fakeCodec() };
   await assert.rejects(voip.CallMedia.start({ ...base, relay: { ...relayData(), tokens: [] } }), /no relay token/);
@@ -146,7 +209,7 @@ class FakeMedia extends EventEmitter {
   closed = false;
   rekeyPeer(p: string) { this.rekeyed.push(p); }
   pushAudio() {}
-  stats() { return { packetsSent: 0, packetsReceived: 0, audioFramesDecoded: 0, rejected: 0, lastPongAt: null }; }
+  stats() { return { packetsSent: 0, packetsReceived: 0, audioFramesDecoded: 0, rejected: 0, late: 0, bindingRequests: 0, reportsSent: 0, reportsReceived: 0, lastPongAt: null }; }
   close() { this.closed = true; this.emit('close'); }
 }
 
@@ -180,8 +243,8 @@ test('outgoing call: offer → ack relay (media starts) → preaccept → accept
   assert.deepEqual(offerStanza.attrs, { to: '222222222222222@lid', id: 'ID1' });
   const offer = voip.nodeChildren(offerStanza)[0];
   assert.equal(offer.attrs['call-creator'], ALICE);
-  assert.deepEqual(voip.nodeChildren(offer).map((c) => c.tag), ['audio', 'net', 'capability', 'destination', 'encopt', 'device-identity']);
-  assert.equal(voip.nodeChildren(offer)[0].attrs.rate, '8000', 'only 8 kHz: steer the peer onto Opus');
+  assert.deepEqual(voip.nodeChildren(offer).map((c) => c.tag), ['audio', 'audio', 'net', 'capability', 'destination', 'encopt', 'device-identity']);
+  assert.deepEqual(voip.nodeChildren(offer).slice(0, 2).map((c) => c.attrs.rate), ['8000', '16000']);
 
   a.deliver({ tag: 'ack', attrs: { class: 'call', type: 'offer', id: 'ID1' }, content: [relayNode(call.id)] });
   await until(() => started.length === 1);
@@ -192,9 +255,14 @@ test('outgoing call: offer → ack relay (media starts) → preaccept → accept
 
   a.deliver({ tag: 'call', attrs: { from: '222222222222222:3@lid' }, content: [{ tag: 'preaccept', attrs: { 'call-id': call.id } }] });
   assert.equal(call.state, 'ringing');
+  assert.equal(voip.nodeChildren(a.last('mute_v2')!)[0].attrs['mute-state'], '0', 'microphone state announced');
   a.deliver({ tag: 'call', attrs: { from: '222222222222222:3@lid' }, content: [{ tag: 'accept', attrs: { 'call-id': call.id } }] });
   assert.equal(call.state, 'connecting');
   assert.deepEqual(medias[0].rekeyed, ['222222222222222:3@lid'], 're-keyed to the answering device');
+  assert.equal(a.last('terminate')!.attrs.to, '222222222222222:0@lid', 'the other device stops ringing');
+  assert.equal(voip.nodeChildren(a.last('terminate')!)[0].attrs.reason, 'accepted_elsewhere');
+  a.deliver({ tag: 'call', attrs: { from: '222222222222222:0@lid' }, content: [{ tag: 'accept', attrs: { 'call-id': call.id } }] });
+  assert.equal(medias[0].rekeyed.length, 1, 'a second answer is ignored');
   medias[0].emit('flowing');
   assert.equal(call.state, 'active');
 
@@ -227,7 +295,7 @@ test('incoming call: offer → preaccept, relaylatency echoed, answer → accept
   assert.deepEqual(a.decrypted, [[from, 'pkmsg']]);
   const pre = a.last('preaccept')!;
   assert.equal(pre.attrs.to, from);
-  assert.equal(voip.nodeChildren(voip.nodeChildren(pre)[0])[0].attrs.rate, '8000');
+  assert.equal(voip.nodeChildren(voip.nodeChildren(pre)[0])[0].attrs.rate, '16000');
 
   a.deliver({ tag: 'call', attrs: { from }, content: [{ tag: 'relaylatency', attrs: { 'call-id': callId }, content: [{ tag: 'te', attrs: { latency: voip.encodeLatency(25), relay_name: 'r1' }, content: Buffer.from([1, 2, 3, 4, 5, 6]) }] }] });
   const rl = voip.nodeChildren(a.last('relaylatency')!)[0];
@@ -237,7 +305,7 @@ test('incoming call: offer → preaccept, relaylatency echoed, answer → accept
   await call.answer();
   const acc = voip.nodeChildren(a.last('accept')!)[0];
   assert.equal(acc.attrs['call-creator'], '222222222222222@lid');
-  assert.equal(voip.nodeChildren(acc)[0].attrs.rate, '8000');
+  assert.equal(voip.nodeChildren(acc)[0].attrs.rate, '16000');
   await until(() => started.length === 1);
   assert.equal(started[0].inbound, true);
   assert.equal(started[0].selfJid, ALICE);
@@ -247,6 +315,43 @@ test('incoming call: offer → preaccept, relaylatency echoed, answer → accept
   assert.equal(call.state, 'ended');
   assert.equal(call.endReason, 'hangup');
   assert.equal(a.last('terminate')!.attrs.to, from);
+});
+
+test('outgoing call: busy device, early audio, early mute, a device without keys', async () => {
+  const a = new FakeAdapter();
+  const encrypt = a.encryptCallKey.bind(a);
+  a.devices = async () => ['222222222222222:0@lid', '222222222222222:3@lid', '222222222222222:9@lid'];
+  a.encryptCallKey = async (jid, key) => { if (jid.includes(':9@')) throw new Error('no session'); return encrypt(jid, key); };
+  const { ctl, medias } = controller(a);
+  const warnings: string[] = [];
+  ctl.on('warn', (w: { code: string }) => warnings.push(w.code));
+  const call = await ctl.place('5491100000000');
+  assert.deepEqual(warnings, ['CALL_KEY_FAILED']);
+  const from = (device: number, tag: string, attrs = {}) =>
+    a.deliver({ tag: 'call', attrs: { from: `222222222222222:${device}@lid` }, content: [{ tag, attrs: { 'call-id': call.id, ...attrs } }] });
+
+  await call.mute(true);
+  assert.equal(a.last('mute_v2'), undefined, 'the callee does not know the call yet');
+  a.deliver({ tag: 'ack', attrs: { class: 'call', type: 'offer' }, content: [relayNode(call.id)] });
+  await until(() => medias.length === 1);
+  from(3, 'preaccept');
+  assert.equal(voip.nodeChildren(a.last('mute_v2')!)[0].attrs['mute-state'], '1');
+
+  from(3, 'reject', { reason: 'busy' });
+  assert.equal(call.state, 'ringing', 'one busy device leaves the others ringing');
+  medias[0].emit('flowing');
+  assert.equal(call.state, 'ringing');
+  from(0, 'accept');
+  assert.equal(call.state, 'active', 'audio arrived before the accept');
+  await call.hangup();
+
+  const declined = await ctl.place('5491100000000');
+  a.deliver({ tag: 'call', attrs: { from: '222222222222222:0@lid' }, content: [{ tag: 'reject', attrs: { 'call-id': declined.id } }] });
+  assert.equal(declined.endReason, 'rejected');
+  assert.equal(voip.nodeChildren(a.last('terminate')!)[0].attrs.reason, 'rejected_elsewhere');
+
+  a.devices = async () => ['222222222222222:9@lid'];
+  await assert.rejects(ctl.place('5491100000000'), /no session/);
 });
 
 test('ignored offers, server errors, reject and the ring timeout', async () => {

@@ -45,7 +45,7 @@ export type VoiceCallState = 'calling' | 'ringing' | 'connecting' | 'active' | '
 export interface CallControllerOptions {
   /** a fresh codec per call */
   codec: () => AudioCodec | Promise<AudioCodec>;
-  /** offered / accepted audio rates (default ['8000']: steers the peer onto Opus) */
+  /** audio rates to advertise (default: 8 and 16 kHz when calling, 16 kHz when answering, both for MLow; ['8000'] asks for plain Opus) */
   audioRates?: string[];
   /** stop ringing an unanswered outgoing call after this long (default 60 s) */
   ringTimeoutMs?: number;
@@ -74,7 +74,7 @@ export class CallError extends Error {
 export class VoiceCall extends EventEmitter {
   state: VoiceCallState;
   endReason: string | null = null;
-  /** codec warning: the peer's voip settings ask for MLow, which wacable cannot decode */
+  /** codec warning: the peer's settings ask for MLow but this side only advertises 8 kHz Opus */
   peerWantsMlow = false;
   /** @internal */ callKey: Uint8Array | null = null;
   /** @internal */ relay: RelayData | null = null;
@@ -85,6 +85,10 @@ export class VoiceCall extends EventEmitter {
   /** @internal */ codec: AudioCodec | null = null;
   /** @internal */ mediaStarting = false;
   /** @internal */ accepted = false;
+  /** @internal authenticated audio from the peer has arrived */ flowing = false;
+  /** @internal the callee's devices that are ringing */ rungDevices: string[] = [];
+  /** @internal */ preaccepted = false;
+  /** @internal our microphone state was announced */ muteAnnounced = false;
   /** @internal */ ringTimer: NodeJS.Timeout | null = null;
   private mutedState = false;
 
@@ -112,14 +116,19 @@ export class VoiceCall extends EventEmitter {
   /** Ends the call (or stops ringing). */
   hangup(): Promise<void> { return this.ctl.hangup(this); }
 
-  /** Sends PCM (16 kHz mono, any length; cut into 60 ms frames). Silence is sent when nothing is queued. */
+  /**
+   * Sends PCM (16 kHz mono, any length; cut into 60 ms frames). Silence is sent
+   * when nothing is queued. Wait for `active`: nobody hears what is sent while it rings.
+   */
   sendAudio(pcm: Int16Array): void { this.media?.pushAudio(pcm); }
 
   /** Mutes or unmutes: silence goes out, and the peer is told. */
   async mute(muted = true): Promise<void> {
     this.mutedState = muted;
     if (this.media) this.media.muted = muted;
-    if (this.state !== 'ended') await this.ctl.sendMute(this, muted);
+    // Before the callee is ready, the state goes out with the first announcement.
+    const early = this.direction === 'outgoing' && !this.muteAnnounced && !this.accepted;
+    if (this.state !== 'ended' && !early) await this.ctl.sendMute(this, muted);
   }
 
   stats(): CallMediaStats | null { return this.media ? this.media.stats() : null; }
@@ -135,11 +144,11 @@ export class VoiceCall extends EventEmitter {
 export class CallController extends EventEmitter {
   private readonly calls = new Map<string, VoiceCall>();
   private readonly unsubscribe: () => void;
-  private readonly audioRates: string[];
+  private readonly answerRates: string[];
 
   constructor(private readonly adapter: CallAdapter, private readonly opts: CallControllerOptions) {
     super();
-    this.audioRates = opts.audioRates || ['8000'];
+    this.answerRates = opts.audioRates || ['16000'];
     this.unsubscribe = adapter.onCallNode((node) => {
       try {
         this.onNode(node);
@@ -172,22 +181,30 @@ export class CallController extends EventEmitter {
     if (!devices.length) throw new CallError('NO_DEVICES', `${peer} has no devices (not on WhatsApp?)`);
     const callKey = randomBytes(32);
     const deviceKeys: OfferDeviceKey[] = [];
+    let failure: unknown;
     for (const jid of devices) {
-      const { type, ciphertext } = await this.adapter.encryptCallKey(jid, callKey);
-      deviceKeys.push({ jid, type, ciphertext });
+      try {
+        const { type, ciphertext } = await this.adapter.encryptCallKey(jid, callKey);
+        deviceKeys.push({ jid, type, ciphertext });
+      } catch (err) { // one stale device must not stop the others from ringing
+        failure = err;
+        this.emit('warn', { code: 'CALL_KEY_FAILED', device: jid, error: err });
+      }
     }
+    if (!deviceKeys.length) throw failure;
     const needIdentity = deviceKeys.some((k) => k.type === 'pkmsg');
     const callId = newCallId();
     const offer = buildOffer({
       callId, to: peer, creator: self, deviceKeys,
       privacyToken: this.adapter.privacyToken ? await this.adapter.privacyToken(peer) : null,
       deviceIdentity: needIdentity ? this.adapter.deviceIdentity() : null,
-      audioRates: this.audioRates
+      audioRates: this.opts.audioRates
     });
     offer.attrs.id = this.adapter.messageId();
     const call = new VoiceCall(this, callId, 'outgoing', peer, { to: peer, creator: self, state: 'calling' });
     call.callKey = callKey;
     call.codec = codec;
+    call.rungDevices = deviceKeys.map((k) => k.jid);
     this.calls.set(callId, call);
     call.ringTimer = setTimeout(() => { if (!call.accepted) this.hangup(call, 'timeout').catch(() => {}); }, this.opts.ringTimeoutMs ?? 60_000);
     try {
@@ -206,7 +223,7 @@ export class CallController extends EventEmitter {
     if (call.state !== 'ringing') throw new CallError('BAD_STATE', `cannot answer a call that is ${call.state}`);
     if (!call.codec) call.codec = await this.opts.codec();
     const accept = buildAccept({
-      callId: call.id, to: call.to, creator: call.creator, audioRates: this.audioRates,
+      callId: call.id, to: call.to, creator: call.creator, audioRates: this.answerRates,
       metadata: { peer_abtest_bucket_id_list: '125208,94276' }
     });
     accept.attrs.id = this.adapter.messageId();
@@ -234,6 +251,7 @@ export class CallController extends EventEmitter {
 
   /** @internal */
   async sendMute(call: VoiceCall, muted: boolean): Promise<void> {
+    call.muteAnnounced = true;
     const node = buildMute(call.id, call.to, call.creator, muted);
     node.attrs.id = this.adapter.messageId();
     await this.adapter.sendNode(node);
@@ -252,7 +270,10 @@ export class CallController extends EventEmitter {
       if (!call) continue;
       switch (child.tag) {
         case 'preaccept':
-          if (call.direction === 'outgoing' && call.state === 'calling') call.setState('ringing');
+          if (call.direction !== 'outgoing') break;
+          if (call.state === 'calling') call.setState('ringing');
+          call.preaccepted = true;
+          this.announceMute(call);
           break;
         case 'accept':
           if (call.direction === 'outgoing') this.onAccept(call, child, from);
@@ -261,7 +282,7 @@ export class CallController extends EventEmitter {
           if (call.direction === 'incoming') this.onRelayLatency(call, child, from);
           break;
         case 'reject':
-          this.finish(call, 'rejected');
+          this.onReject(call, child, from);
           break;
         case 'terminate':
           this.finish(call, child.attrs.reason || 'terminated');
@@ -289,9 +310,9 @@ export class CallController extends EventEmitter {
     call.callKey = callKey;
     call.relay = offer.relay;
     if (offer.relay.peerJid) call.keyPeer = offer.relay.peerJid;
-    call.peerWantsMlow = !!(offer.voipSettings && offer.voipSettings.present && offer.voipSettings.useMlow && !this.audioRates.includes('16000'));
+    call.peerWantsMlow = !!(offer.voipSettings && offer.voipSettings.present && offer.voipSettings.useMlow && !this.answerRates.includes('16000'));
     this.calls.set(call.id, call);
-    const pre = buildPreaccept(call.id, from, creator, this.adapter.messageId(), this.audioRates);
+    const pre = buildPreaccept(call.id, from, creator, this.adapter.messageId(), this.answerRates);
     this.adapter.sendNode(pre).catch((err) => call.emit('warn', { code: 'PREACCEPT_FAILED', error: err }));
     this.emit('incoming', call);
   }
@@ -316,7 +337,39 @@ export class CallController extends EventEmitter {
     this.maybeStartMedia(call);
   }
 
+  /**
+   * A reject speaks for the device that sent it: `busy` or `enc` leaves the
+   * callee's other devices ringing, and on an incoming call it is another device
+   * of this account declining for itself (the caller's terminate ends the call).
+   */
+  private onReject(call: VoiceCall, reject: CallNode, from: string): void {
+    if (call.direction === 'incoming' || ['busy', 'enc'].includes(reject.attrs.reason)) return;
+    this.dismissOthers(call, from, 'rejected_elsewhere');
+    this.finish(call, 'rejected');
+  }
+
+  /** Tells the callee's other devices to stop ringing: WhatsApp leaves that to the caller. */
+  private dismissOthers(call: VoiceCall, answerer: string, reason: string): void {
+    const devices = call.rungDevices;
+    call.rungDevices = [];
+    // Answered under an address we did not ring: we cannot tell which device it was.
+    if (reason === 'accepted_elsewhere' && !devices.some((d) => samePerson(d, answerer))) return;
+    for (const to of devices) {
+      if (samePerson(to, answerer) && deviceOf(to) === deviceOf(answerer)) continue;
+      const node = buildTerminate({ callId: call.id, to, creator: call.creator, reason });
+      node.attrs.id = this.adapter.messageId();
+      this.adapter.sendNode(node).catch((err) => call.emit('warn', { code: 'DISMISS_FAILED', device: to, error: err }));
+    }
+  }
+
+  /** The caller's first mute state, once the callee knows the call and our audio is going out. */
+  private announceMute(call: VoiceCall): void {
+    if (call.direction !== 'outgoing' || call.muteAnnounced || !call.preaccepted || !call.media || call.state === 'ended') return;
+    this.sendMute(call, call.muted).catch((err) => call.emit('warn', { code: 'MUTE_FAILED', error: err }));
+  }
+
   private onAccept(call: VoiceCall, accept: CallNode, from: string): void {
+    if (call.accepted) return; // the first device to answer has the call
     if (from) {
       call.to = from;
       if (from !== call.keyPeer && !(samePerson(from, call.keyPeer) && /:\d+@/.test(call.keyPeer) && !/:\d+@/.test(from))) {
@@ -327,11 +380,13 @@ export class CallController extends EventEmitter {
     const vs = findNode(accept, 'voip_settings');
     if (vs) {
       const text = nodeBytes(vs)?.toString('utf8') || '';
-      call.peerWantsMlow = /"use_mlow_codec_v1"\s*:\s*"true"/.test(text) && !this.audioRates.includes('16000');
+      call.peerWantsMlow = /"use_mlow_codec_v1"\s*:\s*"true"/.test(text) && !this.answerRates.includes('16000');
     }
     call.accepted = true;
     if (call.ringTimer) clearTimeout(call.ringTimer);
     call.setState('connecting');
+    if (call.flowing) call.setState('active'); // the peer's audio can beat its accept
+    this.dismissOthers(call, from, 'accepted_elsewhere');
     this.maybeStartMedia(call);
   }
 
@@ -354,7 +409,7 @@ export class CallController extends EventEmitter {
     if (call.media || call.mediaStarting || call.state === 'ended' || !call.relay || !call.callKey) return;
     if (call.direction === 'incoming' && !call.accepted) return;
     call.mediaStarting = true;
-    if (call.peerWantsMlow) call.emit('warn', { code: 'CODEC_MISMATCH', message: 'the peer asked for MLow audio; wacable sends and decodes Opus only' });
+    if (call.peerWantsMlow) call.emit('warn', { code: 'CODEC_MISMATCH', message: 'the peer asked for MLow audio, but audioRates only advertises 8 kHz Opus' });
     (async () => {
       const codec = call.codec || (await this.opts.codec());
       call.codec = null; // owned by the media session from here on
@@ -367,13 +422,14 @@ export class CallController extends EventEmitter {
       call.media = media;
       media.muted = call.muted;
       media.on('audio', (pcm: Int16Array, info: AudioFrameInfo) => call.emit('audio', pcm, info));
-      media.on('flowing', () => { if (call.accepted) call.setState('active'); });
+      media.on('flowing', () => { call.flowing = true; if (call.accepted) call.setState('active'); });
       media.on('warn', (w: unknown) => call.emit('warn', w));
       media.on('close', (err?: Error) => {
         if (call.state === 'ended') return;
         call.emit('warn', { code: 'MEDIA_LOST', error: err });
         this.hangup(call, 'media_lost').catch(() => {});
       });
+      this.announceMute(call);
     })().catch((err) => {
       call.mediaStarting = false;
       call.emit('warn', { code: 'MEDIA_FAILED', error: err });
@@ -399,4 +455,5 @@ export class CallController extends EventEmitter {
 }
 
 const userOf = (jid: string) => jid.split('@')[0].split(':')[0];
+const deviceOf = (jid: string) => jid.split('@')[0].split(':')[1] || '0';
 const samePerson = (a: string, b: string) => userOf(a) === userOf(b) && a.split('@')[1] === b.split('@')[1];

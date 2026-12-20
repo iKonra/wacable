@@ -23,7 +23,9 @@ src/voip/ and test/fixtures/voip/
   Copyright (c) 2026 Rajeh Taher, MIT License: call media keys (E2E and
   hop-by-hop SRTP, WARP tags), RTP/RTCP and STUN framing, the media pipeline,
   the call signaling stanzas, the call flow (calls.ts, media-session.ts) and
-  the relay channel layout (relay-channel.ts). The known-answer vectors in
+  the relay channel layout (relay-channel.ts). In src/voip/mlow/, the MLow
+  decoder, the bitstream models and the codec tables; the encoder's analysis
+  (encoder.ts, lsf-quant.ts) is wacable's own. The known-answer vectors in
   test/fixtures/voip/ come from the same project. The DTLS and SCTP
   implementations (dtls.ts, sctp.ts, cert.ts) are wacable's own.
 

@@ -43,7 +43,7 @@ import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
 import { createNativeTransport } from '../transport/native';
 import { CallController, type VoiceCall } from '../voip/calls';
-import { loadOpusCodec, type AudioCodec } from '../voip/codec';
+import { createMlowCodec, type AudioCodec } from '../voip/codec';
 
 const META_FILE = 'wacable.json';
 
@@ -99,9 +99,9 @@ export interface LineOptions {
 }
 
 export interface CallOptions {
-  /** a fresh codec per call (default: Opus from `opusscript` or `@discordjs/opus`) */
+  /** a fresh codec per call (default: MLow, WhatsApp's own codec, built in) */
   codec?: () => AudioCodec | Promise<AudioCodec>;
-  /** offered / accepted audio rates (default ['8000'], which steers the peer onto Opus) */
+  /** offered / accepted audio rates (defaults suit MLow; for an Opus codec use ['8000']) */
   audioRates?: string[];
   /** stop ringing an unanswered call after this long (default 60 s) */
   ringTimeoutMs?: number;
@@ -258,8 +258,9 @@ export class Line extends EventEmitter<LineEvents> {
   private _schedule(ms: number, state: LineState = 'reconnecting'): void {
     this._clearTimer();
     this._setState(state);
+    // Not unref'd: between sockets this timer is all that keeps the process
+    // alive (after pairing, the server always closes with 515). stop() clears it.
     this._timer = setTimeout(() => { this._timer = null; void this._connect(); }, ms);
-    if (this._timer.unref) this._timer.unref();
   }
 
   /**
@@ -586,7 +587,6 @@ export class Line extends EventEmitter<LineEvents> {
   /**
    * Rings a user (phone number or JID). Resolves once the offer is out; follow
    * the call with its `state` event, hear it with `audio`, talk with `sendAudio()`.
-   * Needs an Opus codec (`npm install opusscript`) unless `calls.codec` is set.
    */
   async call(chat: string): Promise<VoiceCall> {
     if (!this._conn || this.state !== 'open') throw Object.assign(new Error('The line is not connected'), { code: 'LINE_OFFLINE' });
@@ -603,7 +603,7 @@ export class Line extends EventEmitter<LineEvents> {
     if (!conn.callAdapter) return;
     const opts = this.callOptions || {};
     const ctl = new CallController(conn.callAdapter, {
-      codec: opts.codec || (() => loadOpusCodec()),
+      codec: opts.codec || createMlowCodec,
       audioRates: opts.audioRates,
       ringTimeoutMs: opts.ringTimeoutMs,
       acceptIncoming: async ({ callId, creator }) => {

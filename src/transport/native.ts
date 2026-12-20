@@ -190,7 +190,7 @@ function makeCallAdapter(sock: any, ws: EventEmitter): CallAdapter {
     selfLid: () => creds()?.me?.lid || null,
     async resolveLid(jid) {
       if (jid.endsWith('@lid')) return bareUser(jid);
-      const pn = jid.includes('@') ? bareUser(jid) : `${jid.replace(/[^0-9]/g, '')}@s.whatsapp.net`;
+      const pn = jid.includes('@') ? bareUser(jid.replace(/@c\.us$/, '@s.whatsapp.net')) : `${jid.replace(/[^0-9]/g, '')}@s.whatsapp.net`;
       const mapping = sock.signalRepository.lidMapping;
       let lid: string | null = await mapping.getLIDForPN(pn);
       if (!lid) {

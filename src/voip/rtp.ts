@@ -4,13 +4,15 @@
  *  - RTP: 16-byte speech header and 20-byte DTX header, both with the 0xdebe
  *    extension profile; payload classifiers (DTX, priming, MLow speech); the
  *    send-side sequencer.
- *  - RTCP: compact reports (PT 208/209) and the Sender Report (PT 200).
+ *  - RTCP: compact reports (PT 208/209), the Sender Report (PT 200) and the
+ *    periodic 1:1 call report with its reception statistics.
  *  - SSRCs: derived from the call id and participant LID.
  *  - Relay demux: STUN vs RTP vs RTCP on the relay channel.
  *
  * Ported from meowcaller (MIT, Rajeh Taher), rtp/rtp.go, rtp/rtcp.go,
  * rtp/ssrc.go and relay/relay.go, and checked against its vectors.
  */
+import { randomBytes } from 'node:crypto';
 import { WARP_PIGGYBACK_START_PACKET, audioPiggybackExtension, hkdfSha256 } from './srtp';
 
 export const RTP_PT_OPUS = 120;
@@ -213,6 +215,118 @@ export function buildSenderReport(localSsrc: number, stats: RtcpSenderStats, now
   b.writeUInt32BE(stats.packetsSent >>> 0, 20);
   b.writeUInt32BE(stats.octetsSent >>> 0, 24);
   return b;
+}
+
+/** A random CNAME in the shape native clients use: `xxxxx@pjxxxxxx.org`. */
+export function whatsappRtcpCname(entropy: Uint8Array = randomBytes(6)): string {
+  const hex = Buffer.from(entropy).toString('hex');
+  return `${hex.slice(0, 5)}@pj${hex.slice(5, 11)}.org`;
+}
+
+export interface RtcpReceptionReport {
+  ssrc: number;
+  /** lost since the previous report, in 1/256 */
+  fractionLost: number;
+  cumulativeLost: number;
+  extendedHighestSequence: number;
+  jitter: number;
+  lastSenderReport: number;
+  delaySinceLastSenderReport: number;
+}
+
+/**
+ * The periodic report of a 1:1 call: Sender Report (with a reception block and
+ * 24 zeroed transport bytes once the peer is heard) followed by SDES.
+ */
+export function buildCallReport(localSsrc: number, stats: RtcpSenderStats, nowMs: number, cname: string, report: RtcpReceptionReport | null): Buffer {
+  const sr = Buffer.concat([buildSenderReport(localSsrc, stats, nowMs), Buffer.alloc(report ? 48 : 0)]);
+  if (report) {
+    sr[0] |= 1;
+    sr.writeUInt16BE(sr.length / 4 - 1, 2);
+    sr.writeUInt32BE(report.ssrc >>> 0, 28);
+    sr.writeUInt32BE(((report.fractionLost << 24) | (report.cumulativeLost & 0xffffff)) >>> 0, 32);
+    sr.writeUInt32BE(report.extendedHighestSequence >>> 0, 36);
+    sr.writeUInt32BE(report.jitter >>> 0, 40);
+    sr.writeUInt32BE(report.lastSenderReport >>> 0, 44);
+    sr.writeUInt32BE(report.delaySinceLastSenderReport >>> 0, 48);
+  }
+  const sdes = Buffer.alloc(32);
+  sdes[0] = 0x81; sdes[1] = RTCP_PT_SDES; sdes[3] = 7;
+  sdes.writeUInt32BE(localSsrc >>> 0, 4);
+  sdes[8] = 1; sdes[9] = 18;
+  sdes.write(cname, 10, 18, 'latin1');
+  return Buffer.concat([sr, sdes]);
+}
+
+/** Sender SSRC and compact NTP time of the first Sender Report in a compound packet. */
+export function parseSenderReport(data: Uint8Array): { ssrc: number; compactNtp: number } | null {
+  const b = Buffer.from(data.buffer, data.byteOffset, data.length);
+  for (let at = 0; at + 4 <= b.length;) {
+    const len = (b.readUInt16BE(at + 2) + 1) * 4;
+    if (at + len > b.length) return null;
+    if (b[at + 1] === RTCP_PT_SR && len >= 28) return { ssrc: b.readUInt32BE(at + 4), compactNtp: b.readUInt32BE(at + 10) };
+    at += len;
+  }
+  return null;
+}
+
+/** Sequence numbers this far behind the newest mean a restarted stream, not a late packet. */
+const LATE_WINDOW = 256;
+
+/** Reception state of the peer's audio stream: ordering, loss and jitter (RFC 3550). */
+export class ReceptionStats {
+  private s: {
+    ssrc: number; base: number; max: number; cycles: number; received: number; expectedPrior: number; receivedPrior: number;
+    transit: number; jitter: number; sr: number; srAt: number;
+  } | null = null;
+
+  constructor(private readonly clockRate: number) {}
+
+  /** Whether `seq` is a duplicate or arrived after a newer packet of the same stream. */
+  isLate(ssrc: number, seq: number): boolean {
+    if (!this.s || this.s.ssrc !== ssrc) return false;
+    const behind = (this.s.max - seq) & 0xffff;
+    return behind < LATE_WINDOW;
+  }
+
+  observe(ssrc: number, seq: number, timestamp: number, nowMs: number): void {
+    const transit = (Math.floor((nowMs * this.clockRate) / 1000) - timestamp) | 0;
+    const s = this.s;
+    const ahead = s ? (seq - s.max) & 0xffff : 0;
+    if (!s || s.ssrc !== ssrc || ahead >= 0x8000) { // first packet, or the stream restarted
+      this.s = { ssrc, base: seq, max: seq, cycles: 0, received: 1, expectedPrior: 0, receivedPrior: 0, transit, jitter: 0, sr: 0, srAt: 0 };
+      return;
+    }
+    if (seq < s.max) s.cycles += 0x10000;
+    s.max = seq;
+    s.received++;
+    s.jitter += (Math.abs((transit - s.transit) | 0) - s.jitter) / 16;
+    s.transit = transit;
+  }
+
+  observeSenderReport(ssrc: number, compactNtp: number, nowMs: number): void {
+    if (this.s && this.s.ssrc === ssrc) { this.s.sr = compactNtp; this.s.srAt = nowMs; }
+  }
+
+  /** The block for the next report; null until something was received. */
+  report(nowMs: number): RtcpReceptionReport | null {
+    const s = this.s;
+    if (!s) return null;
+    const expected = s.cycles + s.max - s.base + 1;
+    const interval = expected - s.expectedPrior;
+    const lost = interval - (s.received - s.receivedPrior);
+    s.expectedPrior = expected;
+    s.receivedPrior = s.received;
+    return {
+      ssrc: s.ssrc,
+      fractionLost: interval > 0 && lost > 0 ? Math.min(255, Math.floor((lost * 256) / interval)) : 0,
+      cumulativeLost: Math.max(-0x800000, Math.min(0x7fffff, expected - s.received)),
+      extendedHighestSequence: s.cycles + s.max,
+      jitter: Math.round(s.jitter),
+      lastSenderReport: s.sr,
+      delaySinceLastSenderReport: s.srAt ? Math.floor((Math.max(0, nowMs - s.srAt) * 65536) / 1000) : 0
+    };
+  }
 }
 
 // ---- SSRCs ----------------------------------------------------------------------

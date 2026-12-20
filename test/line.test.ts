@@ -114,3 +114,16 @@ test('manager boots saved sessions one by one', async () => {
   assert.deepEqual(opened[0], ['A', 'connecting']);
   await m2.stopAll();
 });
+
+test('a pending reconnect keeps the process alive; stop() lets it go', async () => {
+  // Right after pairing the server closes with 515. With no socket open, an
+  // unref'd timer let Node exit before the line came back.
+  const { line, conn } = await openLine();
+  conn.close(boom(515));
+  await tick();
+  assert.equal(line.state, 'reconnecting');
+  const timer = (line as any)._timer as NodeJS.Timeout;
+  assert.equal(timer.hasRef(), true);
+  await line.stop();
+  assert.equal((line as any)._timer, null);
+});

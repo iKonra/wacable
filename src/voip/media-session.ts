@@ -2,7 +2,8 @@
  * The media side of a 1:1 call: connect to the relay, allocate, keep the
  * allocation and consent alive (allocate + WhatsApp ping every second), send
  * one audio frame every 60 ms (silence until there is something to say: the
- * relay only bridges once it has seen our stream) and decode what arrives.
+ * relay only bridges once it has seen our stream), report over SRTCP, answer
+ * the relay's consent checks and decode what arrives.
  *
  * Ported from meowcaller (MIT, Rajeh Taher), engine_media.go (runMedia,
  * connectAndAllocate).
@@ -13,15 +14,22 @@ import { AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, type AudioCodec
 import { formatParticipantId } from './participant';
 import { MediaPipeline } from './pipeline';
 import { RelayMediaChannel } from './relay-channel';
-import { classifyRelayPacket, deriveParticipantSsrc, deriveRelayStreamSsrcs, isDtxPayload, isPrimingPayload, isWhatsappAudioPayloadType } from './rtp';
+import {
+  buildCallReport, classifyRelayPacket, deriveParticipantSsrc, deriveRelayStreamSsrcs, isDtxPayload, isPrimingPayload, isWhatsappAudioPayloadType,
+  parseSenderReport, ReceptionStats, rtcpSenderSsrc, whatsappRtcpCname
+} from './rtp';
+import { deriveE2eSrtcpKeys, protectSrtcp, unprotectSrtcp, type SrtpKeys } from './srtp';
 import { pickRelayEndpoint, type RelayData, type RelayEndpoint } from './signaling';
 import {
-  buildWebAllocateRequest, buildWhatsappPing, encodeXorRelayEndpoint, isAllocateError, isAllocateOrBindingSuccess,
+  buildBindingSuccess, buildWebAllocateRequest, buildWhatsappPing, encodeXorRelayEndpoint, isAllocateError, isAllocateOrBindingSuccess,
   isWhatsappPong, parseStunErrorCode
 } from './stun';
 
 /** The app-data stream's SSRC slot. */
 export const APP_DATA_SLOT_WORD = 6;
+
+/** How often the Sender Report goes out. */
+const REPORT_INTERVAL_MS = 1500;
 
 /** What the media session needs from a relay connection. */
 export interface MediaChannelLike {
@@ -50,6 +58,12 @@ export interface CallMediaStats {
   packetsReceived: number;
   audioFramesDecoded: number;
   rejected: number;
+  /** audio that arrived after a newer packet, or twice */
+  late: number;
+  /** consent checks from the relay, all answered */
+  bindingRequests: number;
+  reportsSent: number;
+  reportsReceived: number;
   lastPongAt: number | null;
 }
 
@@ -93,22 +107,30 @@ export class CallMedia extends EventEmitter {
   private readonly silence = new Int16Array(AUDIO_FRAME_SAMPLES);
   private frameTimer: NodeJS.Timeout | null = null;
   private keepaliveTimer: NodeJS.Timeout | null = null;
+  private reportTimer: NodeJS.Timeout | null = null;
+  private readonly reception = new ReceptionStats(AUDIO_SAMPLE_RATE);
+  private readonly cname = whatsappRtcpCname();
+  private readonly rtcpSendKeys: SrtpKeys;
+  private rtcpRecvKeys: SrtpKeys;
+  private rtcpIndex = 1;
   private nextFrameAt = 0;
   private allocated = false;
   private flowing = false;
   private closed = false;
-  private readonly statsData: CallMediaStats = { packetsSent: 0, packetsReceived: 0, audioFramesDecoded: 0, rejected: 0, lastPongAt: null };
+  private readonly statsData: CallMediaStats = { packetsSent: 0, packetsReceived: 0, audioFramesDecoded: 0, rejected: 0, late: 0, bindingRequests: 0, reportsSent: 0, reportsReceived: 0, lastPongAt: null };
 
   private constructor(
     private readonly opts: CallMediaOptions,
     private readonly channel: MediaChannelLike,
     private readonly allocate: Buffer,
-    audioSsrc: number
+    private readonly audioSsrc: number
   ) {
     super();
     this.pipeline = new MediaPipeline({
       callKey: opts.callKey, selfJid: opts.selfJid, peerJid: opts.peerJid, ssrc: audioSsrc, samplesPerPacket: AUDIO_FRAME_SAMPLES
     });
+    this.rtcpSendKeys = deriveE2eSrtcpKeys(opts.callKey, formatParticipantId(opts.selfJid));
+    this.rtcpRecvKeys = deriveE2eSrtcpKeys(opts.callKey, formatParticipantId(opts.peerJid));
   }
 
   static async start(opts: CallMediaOptions): Promise<CallMedia> {
@@ -140,7 +162,10 @@ export class CallMedia extends EventEmitter {
   clearAudio(): void { this.queue = []; this.queued = 0; }
 
   /** The answering device differs from the one we keyed for: re-key the receive side. */
-  rekeyPeer(peerJid: string): void { this.pipeline.rekeyRecv(this.opts.callKey, peerJid); }
+  rekeyPeer(peerJid: string): void {
+    this.pipeline.rekeyRecv(this.opts.callKey, peerJid);
+    this.rtcpRecvKeys = deriveE2eSrtcpKeys(this.opts.callKey, formatParticipantId(peerJid));
+  }
 
   stats(): CallMediaStats { return { ...this.statsData }; }
 
@@ -149,7 +174,8 @@ export class CallMedia extends EventEmitter {
     this.closed = true;
     if (this.frameTimer) clearTimeout(this.frameTimer);
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
-    this.frameTimer = this.keepaliveTimer = null;
+    if (this.reportTimer) clearInterval(this.reportTimer);
+    this.frameTimer = this.keepaliveTimer = this.reportTimer = null;
     try { this.channel.close(); } catch { /* already closed */ }
     try { this.opts.codec.close?.(); } catch { /* ignore */ }
     this.emit('close', err);
@@ -163,6 +189,7 @@ export class CallMedia extends EventEmitter {
     // Allocate and a consent ping before any RTP: the relay drops media until ping → pong.
     this.keepalive();
     this.keepaliveTimer = setInterval(() => this.keepalive(), this.opts.keepaliveMs ?? 1000);
+    this.reportTimer = setInterval(() => this.sendReport(), REPORT_INTERVAL_MS);
     this.nextFrameAt = Date.now();
     this.sendFrame();
   }
@@ -180,6 +207,13 @@ export class CallMedia extends EventEmitter {
   private keepalive(): void {
     this.send(this.allocate);
     this.send(buildWhatsappPing(randomBytes(12)));
+  }
+
+  private sendReport(): void {
+    const now = Date.now();
+    const plain = buildCallReport(this.audioSsrc, this.pipeline.senderStats(), now, this.cname, this.reception.report(now));
+    this.send(protectSrtcp(this.rtcpSendKeys, this.audioSsrc, this.rtcpIndex++, plain));
+    this.statsData.reportsSent++;
   }
 
   private nextFrame(): Int16Array {
@@ -217,16 +251,33 @@ export class CallMedia extends EventEmitter {
     if (this.closed) return;
     this.statsData.packetsReceived++;
     switch (classifyRelayPacket(p)) {
-      case 'stun':
+      case 'stun': {
+        // Consent check: unanswered, the relay drops the binding and the peer's call fails.
+        const answer = buildBindingSuccess(p, this.opts.relay.key!);
+        if (answer) { this.statsData.bindingRequests++; this.send(answer); return; }
         if (isWhatsappPong(p)) this.statsData.lastPongAt = Date.now();
         else if (isAllocateOrBindingSuccess(p)) {
           if (!this.allocated) { this.allocated = true; this.emit('allocated'); }
         } else if (isAllocateError(p)) this.emit('warn', { code: 'ALLOCATE_ERROR', status: parseStunErrorCode(p) });
         return;
+      }
+      case 'rtcp': {
+        const open = unprotectSrtcp(this.rtcpRecvKeys, rtcpSenderSsrc(p), p);
+        if (!open) return;
+        this.statsData.reportsReceived++;
+        const sr = parseSenderReport(open.rtcp);
+        if (sr) this.reception.observeSenderReport(sr.ssrc, sr.compactNtp, Date.now());
+        return;
+      }
       case 'rtp': {
         const pkt = this.pipeline.unprotectAudio(p);
         if (!pkt) { this.statsData.rejected++; return; }
-        if (!isWhatsappAudioPayloadType(pkt.header.payloadType) || isDtxPayload(pkt.payload) || isPrimingPayload(pkt.payload)) return;
+        if (!isWhatsappAudioPayloadType(pkt.header.payloadType)) return;
+        // The channel is unordered; an old packet would run the decoder backwards.
+        const { ssrc, sequenceNumber, timestamp } = pkt.header;
+        if (this.reception.isLate(ssrc, sequenceNumber)) { this.statsData.late++; return; }
+        this.reception.observe(ssrc, sequenceNumber, timestamp, Date.now());
+        if (isDtxPayload(pkt.payload) || isPrimingPayload(pkt.payload)) return;
         let pcm: Int16Array;
         try {
           pcm = this.opts.codec.decode(pkt.payload);
@@ -236,11 +287,11 @@ export class CallMedia extends EventEmitter {
         }
         this.statsData.audioFramesDecoded++;
         if (!this.flowing) { this.flowing = true; this.emit('flowing'); }
-        this.emit('audio', pcm, { ssrc: pkt.header.ssrc, sequenceNumber: pkt.header.sequenceNumber, timestamp: pkt.header.timestamp });
+        this.emit('audio', pcm, { ssrc, sequenceNumber, timestamp });
         return;
       }
       default:
-        return; // RTCP and anything else: not needed to hear the call
+        return; // nothing a voice call needs
     }
   }
 }

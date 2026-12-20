@@ -168,6 +168,13 @@ export function buildWhatsappPing(tx: Uint8Array): Buffer {
   return header(STUN_MSG.whatsappPing, 0, tx);
 }
 
+/** Answer to a relay's Binding Request (ICE consent); null for any other packet. */
+export function buildBindingSuccess(request: Uint8Array, integrityKey: Uint8Array): Buffer | null {
+  if (!isStunPacket(request) || stunMessageType(request) !== STUN_MSG.bindingRequest) return null;
+  const tx = stunTransactionId(request);
+  return tx && encodeStunRequest(STUN_MSG.bindingSuccess, tx, Buffer.alloc(0), integrityKey, true);
+}
+
 export function isStunPacket(data: Uint8Array): boolean { return data.length >= 2 && (data[0] & 0xc0) === 0; }
 
 export function stunMessageType(data: Uint8Array): number {

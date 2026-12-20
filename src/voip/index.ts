@@ -16,5 +16,7 @@ export * from './dtls';
 export * from './sctp';
 export * from './relay-channel';
 export * from './codec';
+export { MlowDecoder } from './mlow/decoder';
+export { MlowEncoder } from './mlow/encoder';
 export * from './media-session';
 export * from './calls';
