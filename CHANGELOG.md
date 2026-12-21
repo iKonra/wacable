@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Faster — binary frame codec**: every frame the client sends or receives
+  goes through it. Encoding writes into one growable buffer instead of an
+  array of bytes, and both sides drop the closures they rebuilt for every
+  node. A message to 6 devices encodes 6× faster, a prekey upload 5×, a
+  256 KiB payload 30×; decoding is 2–4× faster. The bytes on the wire are
+  unchanged.
+- **Fixed — strings named like `Object.prototype` members**: an attribute or
+  content of `constructor`, `__proto__`, `toString` and similar was taken for
+  a dictionary token and sent as an empty string.
+
 ## 0.3.5 — 2026-12-20
 
 - **Fixed — restrictions (463)**: the query that asks WhatsApp whether the

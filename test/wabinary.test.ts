@@ -218,3 +218,19 @@ test('null, undefined and non-scalar attributes are left out consistently', () =
   expect(node.attrs).toEqual({ f: 'kept' });
   expect(Buffer.from(node.content as Buffer).toString()).toBe('body');
 });
+
+test('strings named like Object.prototype members are written, not taken for tokens', () => {
+  for (const s of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    const node = decode(encode({ tag: 'iq', attrs: { id: s }, content: s }));
+    expect(node.attrs.id, s).toBe(s);
+    expect(Buffer.from(node.content as Buffer).toString(), s).toBe(s);
+  }
+});
+
+test('large binary content and long strings survive the growable writer', () => {
+  const blob = Buffer.alloc((1 << 20) + 7, 0xab);
+  const text = 'ñ😀'.repeat(40000);
+  const node = decode(encode({ tag: 'iq', attrs: { id: text }, content: [{ tag: 'media', attrs: {}, content: blob }] }));
+  expect(node.attrs.id).toBe(text);
+  expect(Buffer.compare((node.content as Node[])[0].content as Buffer, blob)).toBe(0);
+});
