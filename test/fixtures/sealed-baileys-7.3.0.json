@@ -1,0 +1,31 @@
+{
+ "about": "Generated with Baileys 7.3.0's nodeMessageSecretCrypto (MIT)",
+ "id": "3EB0POLL",
+ "secret": "0707070707070707070707070707070707070707070707070707070707070707",
+ "iv": "090909090909090909090909",
+ "voteLid": {
+  "encPayload": "a462c9ade8438fd3ce6850c57ee9c81098bcd0c06bdf3f471f2ddd719652cff0a0f3c328e9ec39c1855a921888f892c96780",
+  "author": "900@lid",
+  "sender": "100@lid"
+ },
+ "votePn": {
+  "encPayload": "511c6efe5844e9d8555c2cb6f29f9f492544561943e8e5ffff8d9e81022acc3a2c3a607bfa7db1b7a60d91b82fa8776d6aa0",
+  "author": "5491100000009@s.whatsapp.net",
+  "sender": "5491100000001@s.whatsapp.net"
+ },
+ "voteMixed": {
+  "encPayload": "df183ffdd8c1907ed02ca1ca1453afc6e290656258a22fa5fe9571ddf604ff9ed69e5f2cf586a6c89fbe8cba7bfd6a551e8c",
+  "author": "900@lid",
+  "sender": "5491100000001@s.whatsapp.net"
+ },
+ "event": {
+  "encPayload": "25a8867452befb2061c74c59ddfcca43d450106448c6fe1ee0",
+  "author": "900@lid",
+  "sender": "100@lid"
+ },
+ "edit": {
+  "encPayload": "089fc4797d248693537fc171e17185832a924d470a2a9d3e5c393b7c315fbef61db711f025e44a97b1",
+  "author": "100@lid",
+  "sender": "100@lid"
+ }
+}

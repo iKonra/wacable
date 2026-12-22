@@ -7,7 +7,11 @@ with the [README](../README.md).
 - [Receiving and answering](#receiving-and-answering)
 - [Middleware](#middleware)
 - [Statuses](#statuses)
-- [Creating groups](#creating-groups)
+- [Polls and events](#polls-and-events)
+- [Reacting, editing, deleting, pinning](#reacting-editing-deleting-pinning)
+- [Scheduled messages](#scheduled-messages)
+- [Usernames](#usernames)
+- [Groups](#groups)
 - [Testing your bot](#testing-your-bot)
 - [Close reasons and reconnects](#close-reasons-and-reconnects)
 - [Sessions on disk](#sessions-on-disk)
@@ -177,7 +181,94 @@ line.statuses({ from: '5491100000001' }); // of one person
 - With SendGuard, `reply()` to a status follows the usual rule: only people who
   wrote to you in the last 7 days. Posting a status is not writing to you.
 
-## Creating groups
+## Polls and events
+
+```js
+const poll = await line.sendPoll(group, 'Where do we eat?', ['Pizza', 'Sushi', 'Tacos']);
+
+line.on('pollVote', ({ poll, voter, options }) => {
+  console.log(voter.name, options);                        // Ana [ 'Sushi' ]
+  for (const o of poll.options) console.log(o.name, o.votes);
+});
+line.poll(poll).options; // the count now, with who voted what
+```
+
+```js
+const party = await line.sendEvent(group, {
+  name: 'Year-end party',
+  start: new Date(Date.now() + 3 * 24 * 3600 * 1000),
+  location: 'The office',
+  remindMinutes: 60
+});
+
+line.on('eventAnswer', ({ event, from, response }) => {
+  console.log(from.name, response, event.going.length); // going, notGoing or maybe
+});
+```
+
+- `sendPoll(…, { multiple: true })` lets people choose more than one option.
+  Voting again replaces the vote; an empty `options` means they took it back.
+- **The count survives restarts.** Votes travel encrypted with a secret that is
+  only in the original poll. The line keeps the last 500 polls and events, sent
+  or received, in `interactions.json` inside its session folder.
+- An answer to something older, or sent before the device was linked, cannot be
+  read by anybody: it arrives as an `ANSWER_UNREADABLE` warning.
+- The bot cannot vote. Polls with a closing time or hidden voters are not
+  supported yet.
+
+## Reacting, editing, deleting, pinning
+
+```js
+await line.react(msg, '👍');              // '' takes it back
+const sent = await line.send(chat, 'We open at 8');
+await line.edit(sent, 'We open at 9');    // within 15 minutes
+await line.pin(sent, { days: 7 });        // 1, 7 or 30; unpin(sent)
+await line.delete(sent);                  // for everybody; in your groups, anybody's message
+```
+
+What other people do has its own events, and **does not arrive as `message`**,
+so a bot that answers everything does not answer a thumbs up:
+
+| Event | Has |
+|---|---|
+| `reaction` | `{ chat, from, emoji, to }`; `emoji` is `null` when they took it back, `to` is the key of the message |
+| `messageEdited` | `{ chat, from, id, text, message }` |
+| `messageDeleted` | `{ chat, by, id, original }`; `original` is there if this process saw the message in the last 24 h |
+
+`from` and `by` are who did it, `{ id, phone, name }`, with what WhatsApp says.
+
+## Scheduled messages
+
+```js
+const s = await line.schedule(chat, 'Your appointment is tomorrow at 10', new Date(Date.now() + 3600 * 1000));
+line.scheduled();          // the pending ones, soonest first
+await line.unschedule(s);  // before its time
+```
+
+WhatsApp keeps the message and posts it: **your process can be off at that
+moment**. Only a text, an image or a video, to a person or a group.
+
+- SendGuard checks it when you schedule it, not when it is posted.
+- `confirmed: false` means WhatsApp did not answer in 20 s; it may still go out.
+- A chat takes a limited number of them: `SCHEDULE_LIMIT`. If one fails at its
+  time you get a `SCHEDULED_FAILED` warning, if the line is connected.
+- `scheduled()` lists what this line scheduled, not what you did on the phone.
+- The ones other people schedule for you reach `message` at their time, like any
+  other.
+
+## Usernames
+
+```js
+await line.send('@ana.perez', 'Hi!');
+const user = await line.findUser('@ana.perez'); // { id, username } or null
+```
+
+Some accounts ask for a key: `USERNAME_KEY`. Pass it once with
+`findUser('@ana.perez', { key: '1234' })`; the result is remembered for an hour.
+WhatsApp is still rolling usernames out. SendGuard still allows only replies:
+finding someone's username is not permission to write to them.
+
+## Groups
 
 ```js
 const group = await line.createGroup('Neighbours', ['5491100000001', '5491100000002'], {
@@ -188,15 +279,28 @@ await line.send(group.id, 'Welcome!');
 if (group.notAdded.length) {
   const link = await line.groupInviteLink(group.id); // give it to them another way
 }
+
+line.on('groupMembers', async ({ group, action, members }) => {
+  if (action === 'add') await line.send(group, `Welcome, ${members.length} new!`);
+});
 ```
+
+| Call | What it does |
+|---|---|
+| `groups()`, `groupInfo(id)` | the groups this account is in, with their members |
+| `addToGroup(id, people)` | returns `{ added, notAdded }` |
+| `removeFromGroup(id, people)`, `makeAdmin(id, people)`, `removeAdmin(id, people)` | need to be an admin; `GROUP_CHANGE_FAILED` says who was refused |
+| `renameGroup(id, subject)`, `describeGroup(id, text)` | |
+| `joinGroup(link)`, `leaveGroup(id)` | `joinGroup` gives `undefined` if an admin has to approve it |
 
 `notAdded` lists who WhatsApp left out, usually with code `403`: their privacy
 settings do not let this account add them. Only add people who agreed to it:
 adding strangers to groups gets a number reported. SendGuard allows 5 new
-groups a day.
+groups a day, and 50 people added to existing ones.
 
-To manage a group afterwards (add, remove, promote, rename) use the engine's
-socket: `line.socket?.groupParticipantsUpdate(group.id, [jid], 'add')`.
+To mention everybody: `line.send(group.id, { text: 'Meeting at 6', mentionAll: true })`.
+For the rest (settings, join requests, communities) use the engine's socket:
+`line.socket`.
 
 ## Testing your bot
 
@@ -231,6 +335,11 @@ test('answers with the menu', async () => {
 | `user.expectSilence(ms)` | fails if the bot answers |
 | `user.read()` | blue ticks, on statuses too |
 | `user.postStatus(content)`, `user.deleteStatus(s)`, `user.sawStatus(s)` | a contact's status, and whether the bot viewed it |
+| `user.vote(poll, …options)`, `user.answerEvent(event, 'going')` | answers a poll or an event of the bot |
+| `user.react(msg, '👍')`, `user.edit(msg, text)`, `user.delete(msg)` | what people do with a message |
+| `user.joinGroup(id)`, `user.leaveGroup(id)` | a group made with `createGroup()` |
+| `wa.scheduled`, `wa.postScheduled()` | what the bot scheduled, and its time coming |
+| `wa.user(phone, { username: 'ana', usernameKey })` | someone the bot can find by username |
 | `user.statuses` | the bot's statuses this user can see |
 | `wa.user(phone, { addable: false })` | someone the bot cannot add to groups |
 | `wa.disconnect(statusCode?)` | a network drop, or 401 logged out, 403 banned, 440 replaced, 515 restart |
@@ -341,7 +450,7 @@ SendGuard rules (all limits configurable via `new SendGuard({ limits })`):
 | `LINE_PACED` | past the daily cap (700; 250 → 500 during the first 4 days after pairing) the line keeps answering, one message every 5-15 s |
 | `LINE_RESTRICTED` | WhatsApp restricted the account: only chats active in the last 24 h and reduced caps, until the end WhatsApp reports (1 h if it does not say) |
 | `LINE_COOLDOWN` | 3 server rejections in 10 min pause the line for 15 min |
-| `DAILY_LIMIT` | 30 statuses and 5 new groups per day (`statusesPerDay`, `groupsPerDay`). WhatsApp does not publish its own limits: these are cautious guesses |
+| `DAILY_LIMIT` | 30 statuses, 5 new groups and 50 people added to groups per day (`statusesPerDay`, `groupsPerDay`, `groupAddsPerDay`). WhatsApp does not publish its own limits: these are cautious guesses |
 
 Sends are serialized per line with a random 1.2-3.5 s gap, and "typing…" /
 "recording…" is shown for a time proportional to the message. Messages sent

@@ -166,6 +166,26 @@ export interface CreatedGroup extends GroupInfo {
   notAdded: Array<{ id: string; phone?: string; code: string }>;
 }
 
+/** People joined, left, or changed role in a group. */
+export interface GroupMembersUpdate {
+  group: string;
+  action: 'add' | 'remove' | 'promote' | 'demote';
+  members: GroupMember[];
+  /** JID of who did it (the same person, when someone joins or leaves alone) */
+  by?: string;
+}
+
+/** What a poll vote, an event answer or an encrypted edit says. */
+export interface OpenedAnswer {
+  /** hex SHA-256 of each chosen option */
+  options?: string[];
+  response?: 'going' | 'notGoing' | 'maybe';
+  /** ms since epoch, when it says so inside */
+  at?: number;
+  /** the new content of the message */
+  edited?: Record<string, any>;
+}
+
 /** How a text or voice status looks. */
 export interface StatusStyle {
   /** `#rrggbb`, behind a text or a voice note */
@@ -182,6 +202,9 @@ export interface StatusStyle {
  *   'creds' ()                              credentials changed: persist them
  *   'messages' (MessagesUpsert)
  *   'statuses' (WaMessage[])                contacts' statuses that were already up when the device was linked
+ *   'groupMembers' (GroupMembersUpdate)
+ *   'reveal' ({ keyId, key, at? })          the key (base64) of a message somebody scheduled
+ *   'scheduledPost' ({ keyId, ok, status }) a message this account scheduled was posted, or failed
  *   'ack' ({ id: string, error?: string })  server ack of an outgoing message
  *   'receipt' (Receipt)                    an outgoing message was delivered / read / played
  *   'offline:preview' | 'offline:activity' | 'offline:complete'
@@ -206,6 +229,22 @@ export interface Connection extends EventEmitter {
   createGroup?(subject: string, members: string[]): Promise<CreatedGroup>;
   setGroupDescription?(id: string, description: string): Promise<void>;
   groupInviteCode?(id: string): Promise<string>;
+  groups?(): Promise<GroupInfo[]>;
+  groupInfo?(id: string): Promise<GroupInfo>;
+  /** the code of each person: `200` is done */
+  updateGroupMembers?(id: string, jids: string[], action: GroupMembersUpdate['action']): Promise<Array<{ id: string; code: string }>>;
+  renameGroup?(id: string, subject: string): Promise<void>;
+  leaveGroup?(id: string): Promise<void>;
+  /** returns the group's id; undefined if an admin has to approve it first */
+  joinGroup?(code: string): Promise<string | undefined>;
+  /** cancels a message sent with the option `scheduledTimestamp` (unix seconds) */
+  unschedule?(jid: string, key: MessageKey, keyId: string): Promise<void>;
+  /** the content of a scheduled message, with its key */
+  openScheduled?(sealed: { encIv: Buffer; encPayload: Buffer; secret?: Buffer }, key: Buffer): Record<string, any>;
+  /** decrypts a poll vote, event answer or edit; `author` null means this account. Null if it cannot */
+  openAnswer?(msg: WaMessage, original: { id: string; secret: Buffer; author: MessageKey | null }): Promise<OpenedAnswer | null>;
+  /** the JID behind a username; `keyRequired` if it needs its key, null if nobody has it */
+  findUsername?(username: string, key?: string): Promise<{ id: string } | { keyRequired: true } | null>;
   /** the implementation's own socket (optional; `Line.socket`) */
   raw?: unknown;
   end(reason?: Error): void;

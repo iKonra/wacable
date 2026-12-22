@@ -89,6 +89,8 @@ export type BaileysEventMap = {
     'groups.upsert': GroupMetadata[];
     'groups.update': Partial<GroupMetadata>[];
     /** apply an action to participants in a group */
+    'scheduled-message.reveal': { rkid?: string; rk?: string; st?: string | number; chat_jid?: string };
+    'scheduled-message.post': { rkid?: string; status?: string };
     'group-participants.update': {
         id: string;
         author: string;

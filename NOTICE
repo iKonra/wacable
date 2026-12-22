@@ -12,7 +12,9 @@ src/engine/
   The code has been modified: its third-party dependencies were replaced by
   wacable's own modules (errors, caches, mutexes, logging, crypto primitives),
   protocol tracing hooks were added, and it is being rewritten module by module
-  (see docs/ROADMAP.md).
+  (see docs/ROADMAP.md). Scheduled messages (Utils/scheduled-messages.js) and
+  the username lookup (Socket/chats.js) are ported from Baileys 7.3.0, whose code
+  also generated test/fixtures/sealed-baileys-7.3.0.json.
 
 src/engine/WAProto/
   Protocol buffer definitions for WhatsApp Web, distributed with Baileys under

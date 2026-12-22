@@ -8,7 +8,7 @@ import { chatModificationToAppPatch, decodePatches, decodeSyncdSnapshot, encodeS
 import { makeMutex } from '../Utils/make-mutex.js';
 import processMessage from '../Utils/process-message.js';
 import { buildTcTokenFromJid } from '../Utils/tc-token-utils.js';
-import { getBinaryNodeChild, getBinaryNodeChildren, isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, jidDecode, jidNormalizedUser, reduceBinaryNodeToDictionary, S_WHATSAPP_NET } from '../WABinary/index.js';
+import { assertNodeErrorFree, getBinaryNodeChild, getBinaryNodeChildren, isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, jidDecode, jidNormalizedUser, reduceBinaryNodeToDictionary, S_WHATSAPP_NET } from '../WABinary/index.js';
 import { USyncQuery, USyncUser } from '../WAUSync/index.js';
 import { makeSocket } from './socket.js';
 export const buildProfilePictureQueryContent = (type, tcTokenContent) => {
@@ -266,6 +266,33 @@ export const makeChatsSocket = (config) => {
     };
     const updateProfileName = async (name) => {
         await chatModify({ pushNameSetting: name }, '');
+    };
+    /** The account behind a username: `{ lid }`, `{ keyRequired: true }` or null. From Baileys 7.3.0. */
+    const resolveUsername = async (username, key) => {
+        const contact = { tag: 'contact', attrs: { username, ...(key ? { pin: key } : {}) } };
+        const result = await query({
+            tag: 'iq',
+            attrs: { to: S_WHATSAPP_NET, type: 'get', xmlns: 'usync' },
+            content: [{
+                    tag: 'usync',
+                    attrs: { context: 'interactive', mode: 'query', sid: generateMessageTag(), last: 'true', index: '0' },
+                    content: [
+                        { tag: 'query', attrs: {}, content: [{ tag: 'contact', attrs: { addressing_mode: 'lid' } }] },
+                        { tag: 'list', attrs: {}, content: [{ tag: 'user', attrs: {}, content: [contact] }] }
+                    ]
+                }]
+        });
+        const list = getBinaryNodeChildren(getBinaryNodeChild(getBinaryNodeChild(result, 'usync'), 'list'), 'user');
+        const found = getBinaryNodeChild(list[0], 'contact');
+        if (list.length !== 1 || !found) {
+            return null;
+        }
+        assertNodeErrorFree(found);
+        if (found.attrs.type === 'out') {
+            return null;
+        }
+        // the server leaves the jid out when the key is missing or wrong
+        return list[0].attrs.jid ? { lid: jidNormalizedUser(list[0].attrs.jid) } : { keyRequired: true };
     };
     const fetchBlocklist = async () => {
         const result = await query({
@@ -1163,6 +1190,7 @@ export const makeChatsSocket = (config) => {
         presenceSubscribe,
         profilePictureUrl,
         fetchBlocklist,
+        resolveUsername,
         fetchStatus,
         fetchDisappearingDuration,
         updateProfilePicture,

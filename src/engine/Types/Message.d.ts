@@ -7,6 +7,8 @@ import type { GroupMetadata } from './GroupMetadata.js';
 import type { CacheStore } from './Socket.js';
 export { proto as WAProto };
 export type WAMessage = proto.IWebMessageInfo & {
+    /** of a message sent with `scheduledTimestamp`; needed to cancel it */
+    revealKeyId?: string;
     key: WAMessageKey;
     messageStubParameters?: any;
     category?: string;
@@ -98,6 +100,8 @@ export type PollMessageOptions = {
     toAnnouncementGroup?: boolean;
 };
 export type EventMessageOptions = {
+    /** remind the guests this many seconds before the start */
+    reminderOffsetSec?: number;
     name: string;
     description?: string;
     startDate: Date;
@@ -240,6 +244,8 @@ export type MessageRelayOptions = MinimalRelayOptions & {
     statusJidList?: string[];
 };
 export type MiscMessageGenerationOptions = MinimalRelayOptions & {
+    /** unix seconds: WhatsApp keeps the message and posts it then */
+    scheduledTimestamp?: number;
     /** optional, if you want to manually set the timestamp of the message */
     timestamp?: Date;
     /** the message you want to quote */

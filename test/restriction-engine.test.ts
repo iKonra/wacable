@@ -14,6 +14,8 @@ vi.mock('../src/engine/Socket/messages-send.js', () => ({
     authState: { creds: { me: { id: '5490000000001@s.whatsapp.net' } }, keys: { get: async () => ({}), set: async () => {} } },
     signalRepository: { lidMapping: { getLIDForPN: async () => null, getPNForLID: async () => null } },
     serverProps: {},
+    sendNode: async () => {},
+    notificationMutex: { mutex: (fn: () => unknown) => fn() },
     issuePrivacyTokens: async () => ({ tag: 'iq', attrs: {} }),
     fetchAccountReachoutTimelock: () => state.lookup(),
     registerSocketEndHandler: () => {},
@@ -21,6 +23,8 @@ vi.mock('../src/engine/Socket/messages-send.js', () => ({
   })
 }));
 
+// @ts-ignore engine JS module
+const { makeEventBuffer } = await import('../src/engine/Utils/event-buffer.js');
 const { makeMessagesRecvSocket } = await import('../src/engine/Socket/messages-recv.js');
 const settle = () => new Promise((r) => setTimeout(r, 5));
 const quiet = { info() {}, warn() {}, debug() {}, trace() {}, error() {}, child() { return quiet; } } as any;
@@ -28,11 +32,11 @@ const reject = (id: string, error: string) => state.ws.emit('CB:ack,class:messag
 
 let updates: any[];
 beforeEach(() => {
-  state.ev = Object.assign(new EventEmitter(), { createBufferedFunction: (fn: unknown) => fn });
+  state.ev = makeEventBuffer(quiet);
   state.ws = new EventEmitter();
   updates = [];
   state.ev.on('messages.update', (u: any[]) => updates.push(...u.map((x) => x.key.id)));
-  makeMessagesRecvSocket({ logger: quiet } as any);
+  makeMessagesRecvSocket({ logger: quiet, shouldIgnoreJid: () => false } as any);
 });
 
 test('a 463 asks the server once at a time, and again for a later one', async () => {
@@ -63,4 +67,15 @@ test('a failed query is harmless and other rejections do not ask', async () => {
   await settle();
   expect(asked).toBe(2);
   expect(updates).toEqual(['A', 'B', 'C']);
+});
+
+test('the key of a scheduled message and the outcome of ours are passed on', async () => {
+  const seen: any[] = [];
+  state.ev.on('scheduled-message.reveal', (d: any) => seen.push(d));
+  state.ev.on('scheduled-message.post', (d: any) => seen.push(d));
+  const notify = (op_name: string, data: any) => state.ws.emit('CB:notification', { tag: 'notification', attrs: { id: '1', from: 's.whatsapp.net', type: 'mex' }, content: [{ tag: 'update', attrs: { op_name }, content: Buffer.from(JSON.stringify({ data })) }] });
+  notify('NotificationScheduledMessageReveal', { xwa2_notify_scheduled_message_reveal: { rkid: 'K', rk: 'a_-b', st: '1' } });
+  notify('NotificationScheduledMessagePost', { xwa2_notify_scheduled_message_post: { rkid: 'K', status: 'SUCCESS' } });
+  await settle();
+  expect(seen).toEqual([{ rkid: 'K', rk: 'a_-b', st: '1' }, { rkid: 'K', status: 'SUCCESS' }]);
 });

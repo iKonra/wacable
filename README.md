@@ -95,7 +95,9 @@ only the connection to WhatsApp is fake.
 | **Many numbers** | One process, one `LineManager`, a session folder and an optional proxy per line. |
 | **Seeing what happens** | `TraceBus` measures how long messages take to be accepted, delivered and read, with a Prometheus exporter. |
 | **Conversations as code** | `await line.chat(n).ask('Your name?')`, `sent.waitForAck('read')`, with timeouts. |
-| **Statuses and groups** | Post, see and answer statuses; create groups and learn who could not be added. Tested engine to engine, not yet with real phones. |
+| **Polls and events** | `line.sendPoll()`, and each vote arrives read, with the count, also after a restart. |
+| **Scheduled messages** | `line.schedule(chat, text, date)`: WhatsApp posts it even if your process is off. |
+| **Statuses, groups, usernames** | Post and answer statuses, run groups and welcome who joins, write to `@name`. Like polls, events and scheduled messages: tested engine to engine, not yet with real phones. |
 | **Voice calls** | Place and answer 1:1 calls with raw audio in and out. Experimental: it has worked with real phones, in a handful of calls. |
 
 All of it is in the [guide](https://github.com/iKonra/wacable/blob/main/docs/GUIDE.md).

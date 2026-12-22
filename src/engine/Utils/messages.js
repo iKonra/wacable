@@ -419,7 +419,11 @@ export const generateWAMessageContent = async (message, options) => {
         m.eventMessage.name = message.event.name;
         m.eventMessage.description = message.event.description;
         m.eventMessage.startTime = startTime;
-        m.eventMessage.endTime = message.event.endDate ? message.event.endDate.getTime() / 1000 : undefined;
+        m.eventMessage.endTime = message.event.endDate ? Math.floor(message.event.endDate.getTime() / 1000) : undefined;
+        if (message.event.reminderOffsetSec !== undefined) {
+            m.eventMessage.hasReminder = true;
+            m.eventMessage.reminderOffsetSec = message.event.reminderOffsetSec;
+        }
         m.eventMessage.isCanceled = message.event.isCancelled ?? false;
         m.eventMessage.extraGuestsAllowed = message.event.extraGuestsAllowed;
         m.eventMessage.isScheduleCall = message.event.isScheduleCall ?? false;

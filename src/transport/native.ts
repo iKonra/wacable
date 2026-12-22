@@ -21,8 +21,11 @@ import makeWASocket, {
 import type { CallAdapter } from '../voip/calls';
 import { languageForCountry } from '../identity/fingerprint';
 import { noopLogger } from '../util/logger';
+import { openScheduledMessage } from '../engine/Utils/scheduled-messages.js';
+import { contentOf } from '../line/automation';
 import { STATUS_JID } from '../line/statuses';
-import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, CreatedGroup, Receipt, RestrictionUpdate, Transport, WaVersion } from './transport';
+import { openSealed } from './sealed';
+import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, CreatedGroup, GroupInfo, GroupMember, GroupMembersUpdate, MessageKey, OpenedAnswer, Receipt, RestrictionUpdate, Transport, WaMessage, WaVersion } from './transport';
 
 /** proto.WebMessageInfo.Status: DELIVERY_ACK = 3, READ = 4, PLAYED = 5 */
 const RECEIPT_STATUS: Record<number, Receipt['status']> = { 3: 'delivered', 4: 'read', 5: 'played' };
@@ -42,15 +45,23 @@ export function toRestriction(lock: { isActive?: boolean; timeEnforcementEnds?: 
   };
 }
 
+function toMember(p: any): GroupMember {
+  const pn = [p.id, p.phoneNumber].find((j) => typeof j === 'string' && j.endsWith('@s.whatsapp.net'));
+  return { id: p.id, ...(pn ? { phone: bareUser(pn).split('@')[0]! } : {}), admin: !!p.admin };
+}
+
+const toGroup = (meta: any): GroupInfo => ({ id: meta.id, subject: meta.subject, members: (meta.participants || []).map(toMember) });
+
+const RESPONSES: Record<number, OpenedAnswer['response']> = { 1: 'going', 2: 'notGoing', 3: 'maybe' };
+
 /** The engine's answer to "create group": who got in and who did not. */
 export function toCreatedGroup(meta: { id: string; subject: string; participants: any[] }): CreatedGroup {
   const members: CreatedGroup['members'] = [];
   const notAdded: CreatedGroup['notAdded'] = [];
   for (const p of meta.participants) {
-    const pn = [p.id, p.phoneNumber].find((j) => typeof j === 'string' && j.endsWith('@s.whatsapp.net'));
-    const who = { id: p.id as string, ...(pn ? { phone: bareUser(pn).split('@')[0]! } : {}) };
+    const { admin, ...who } = toMember(p);
     if (p.error) notAdded.push({ ...who, code: String(p.error) });
-    else members.push({ ...who, admin: !!p.admin });
+    else members.push({ ...who, admin });
   }
   return { id: meta.id, subject: meta.subject, members, notAdded };
 }
@@ -137,6 +148,16 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
       sock.ev.on('messaging-history.set', ({ messages }: { messages: any[] }) => {
         const statuses = (messages || []).filter((m) => m?.key?.remoteJid === STATUS_JID);
         if (statuses.length) conn.emit('statuses', statuses);
+      });
+      sock.ev.on('group-participants.update', ({ id, author, participants, action }: any) => {
+        if (!['add', 'remove', 'promote', 'demote'].includes(action)) return;
+        conn.emit('groupMembers', { group: id, action, members: (participants || []).map(toMember), ...(author ? { by: author } : {}) } satisfies GroupMembersUpdate);
+      });
+      sock.ev.on('scheduled-message.reveal', ({ rkid, rk, st }) => {
+        if (rkid && rk) conn.emit('reveal', { keyId: rkid, key: Buffer.from(rk, 'base64url').toString('base64'), ...(Number(st) > 0 ? { at: Number(st) * 1000 } : {}) });
+      });
+      sock.ev.on('scheduled-message.post', ({ rkid, status }) => {
+        if (rkid && status) conn.emit('scheduledPost', { keyId: rkid, ok: status === 'SUCCESS', status });
       });
       // Delivery / read / played receipts for what we sent: 1:1 chats arrive as
       // status updates, groups as per-member receipts.
@@ -225,6 +246,20 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
           if (!code) throw new Error(`WhatsApp gave no invite code for ${id}`);
           return code;
         },
+        groups: async () => Object.values(await sock.groupFetchAllParticipating()).map(toGroup),
+        groupInfo: async (id: string) => toGroup(await sock.groupMetadata(id)),
+        updateGroupMembers: async (id: string, jids: string[], action: GroupMembersUpdate['action']) =>
+          (await sock.groupParticipantsUpdate(id, jids, action)).map((r) => ({ id: String(r.jid), code: String(r.status) })),
+        renameGroup: (id: string, subject: string) => sock.groupUpdateSubject(id, subject),
+        leaveGroup: (id: string) => sock.groupLeave(id),
+        joinGroup: (code: string) => sock.groupAcceptInvite(code),
+        unschedule: (jid: string, key: MessageKey, keyId: string) => sock.unscheduleMessage(jid, { id: key.id ?? null, participant: key.participant ?? null }, keyId),
+        openScheduled: ({ encIv, encPayload, secret }: any, key: Buffer) => openScheduledMessage({ encIv, encPayload }, key, secret) as Record<string, any>,
+        openAnswer: (msg: WaMessage, original: any) => openAnswer(sock, msg, original),
+        findUsername: async (username: string, key?: string) => {
+          const found = await sock.resolveUsername(username, key);
+          return found?.lid ? { id: found.lid } : found?.keyRequired ? { keyRequired: true } : null;
+        },
         raw: sock,
         requestPairingCode: (phone: string) => sock.requestPairingCode(String(phone).replace(/[^0-9]/g, '')),
         end: (reason?: Error) => { try { sock.end(reason); } catch { /* already closed */ } },
@@ -243,6 +278,45 @@ const bareUser = (jid: string) => {
   const [user, server] = jid.split('@');
   return `${user.split(':')[0]}@${server}`;
 };
+
+/** Every JID a user goes by. The other side may have used any of them to encrypt. */
+async function formsOf(sock: any, key: MessageKey | null): Promise<string[]> {
+  const me = sock.authState.creds.me;
+  const known: string[] = (!key || key.fromMe ? [me.lid, me.id] : key.participant ? [key.participant, key.participantAlt] : [key.remoteJid, key.remoteJidAlt]).filter(Boolean).map(bareUser);
+  const mapping = sock.signalRepository.lidMapping;
+  for (const jid of [...known]) {
+    const other = await (jid.endsWith('@lid') ? mapping.getPNForLID(jid) : mapping.getLIDForPN(jid)).catch(() => null);
+    if (other) known.push(bareUser(other));
+  }
+  return [...new Set(known)];
+}
+
+export async function openAnswer(sock: any, msg: WaMessage, { id, secret, author }: { id: string; secret: Buffer; author: MessageKey | null }): Promise<OpenedAnswer | null> {
+  const c = contentOf(msg);
+  const [authors, senders] = await Promise.all([formsOf(sock, author), formsOf(sock, msg.key)]);
+  const open = (use: Parameters<typeof openSealed>[0], sealed: any) => openSealed(use, sealed ?? {}, { id, secret, authors, senders });
+  if (c?.pollUpdateMessage) {
+    const plain = open('Poll Vote', c.pollUpdateMessage.vote);
+    return plain && { options: (proto.Message.PollVoteMessage.decode(plain).selectedOptions ?? []).map((h) => Buffer.from(h).toString('hex')) };
+  }
+  if (c?.encEventResponseMessage) {
+    const plain = open('Event Response', c.encEventResponseMessage);
+    const answer = plain && proto.Message.EventResponseMessage.decode(plain);
+    const response = answer && RESPONSES[Number(answer.response)];
+    return response ? { response, ...(Number(answer.timestampMs) > 0 ? { at: Number(answer.timestampMs) } : {}) } : null;
+  }
+  if (c?.secretEncryptedMessage) {
+    // only the author may edit
+    if (!authors.some((a) => senders.includes(a))) return null;
+    const plain = open('Message Edit', c.secretEncryptedMessage);
+    if (!plain) return null;
+    const inner = proto.Message.decode(plain) as Record<string, any>;
+    const edit = contentOf({ key: {}, message: inner })?.protocolMessage;
+    if (edit?.key?.id && edit.key.id !== id) return null;
+    return { edited: edit?.editedMessage ?? inner };
+  }
+  return null;
+}
 
 /** Voice calls over the engine: raw call stanzas, Signal for the call key, usync for devices. */
 function makeCallAdapter(sock: any, ws: EventEmitter): CallAdapter {

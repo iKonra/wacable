@@ -68,10 +68,12 @@ export interface SendLimits {
   statusesPerDay: number;
   /** groups created per day */
   groupsPerDay: number;
+  /** people added to existing groups per line per day: adding strangers gets a number reported */
+  groupAddsPerDay: number;
 }
 
 /** What is limited by day and not by contact. */
-export type GuardedAction = 'status' | 'group';
+export type GuardedAction = 'status' | 'group' | 'member';
 
 export const DEFAULT_LIMITS: Readonly<SendLimits> = Object.freeze<SendLimits>({
   replyWindowMs: 7 * 24 * 60 * 60 * 1000,
@@ -103,7 +105,8 @@ export const DEFAULT_LIMITS: Readonly<SendLimits> = Object.freeze<SendLimits>({
   rejectionCooldownMs: 15 * 60 * 1000,
   restrictionCodes: ['463'],
   statusesPerDay: 30,
-  groupsPerDay: 5
+  groupsPerDay: 5,
+  groupAddsPerDay: 50
 });
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -199,7 +202,7 @@ export class SendGuard {
   private _state(lineId: string): LineState {
     let s = this._lines.get(lineId);
     if (!s) {
-      s = { sends: [], chatSends: new Map(), prints: new Map(), unanswered: new Map(), lastIn: new Map(), queue: Promise.resolve(), lastSendAt: 0, rejections: [], restrictedUntil: 0, cooldownUntil: 0, slots: new Map(), actions: { status: [], group: [] } };
+      s = { sends: [], chatSends: new Map(), prints: new Map(), unanswered: new Map(), lastIn: new Map(), queue: Promise.resolve(), lastSendAt: 0, rejections: [], restrictedUntil: 0, cooldownUntil: 0, slots: new Map(), actions: { status: [], group: [], member: [] } };
       this._lines.set(lineId, s);
     }
     return s;
@@ -345,27 +348,28 @@ export class SendGuard {
    * `check()` for posting a status or creating a group: the line's own state
    * and a daily cap. The rules about contacts do not apply.
    */
-  checkAction({ lineId, action, connectedAt, linkedAt, now = Date.now() }: { lineId: string; action: GuardedAction; connectedAt: number; linkedAt?: number; now?: number }): true {
+  checkAction({ lineId, action, count = 1, connectedAt, linkedAt, now = Date.now() }: { lineId: string; action: GuardedAction; count?: number; connectedAt: number; linkedAt?: number; now?: number }): true {
     if (!connectedAt) throw new SendBlockedError('LINE_OFFLINE', 'The line is not connected.');
     const warm = this.warmupRemainingMs({ connectedAt, linkedAt, now });
     if (warm > 0) throw new SendBlockedError('LINE_WARMUP', 'The connection just (re)started; try again shortly.', warm);
     const s = this._state(lineId);
     if (s.cooldownUntil > now) throw new SendBlockedError('LINE_COOLDOWN', 'WhatsApp rejected several sends in a row; the line is paused to avoid a harsher penalty.', s.cooldownUntil - now);
-    if (action === 'group' && s.restrictedUntil > now) throw new SendBlockedError('LINE_RESTRICTED', 'WhatsApp restricted this line; creating groups now would make it worse.', s.restrictedUntil - now);
+    if (action !== 'status' && s.restrictedUntil > now) throw new SendBlockedError('LINE_RESTRICTED', 'WhatsApp restricted this line; creating groups or adding people now would make it worse.', s.restrictedUntil - now);
     const done = s.actions[action];
     prune(done, now - DAY);
-    const max = action === 'group' ? this.limits.groupsPerDay : this.limits.statusesPerDay;
-    if (done.length >= max) {
-      const freeAt = max > 0 ? done[done.length - max]! + DAY : 0;
-      throw new SendBlockedError('DAILY_LIMIT', `This line reached its limit of ${max} ${action === 'group' ? 'new groups' : 'statuses'} per day.`, freeAt - now);
+    const [max, what] = { status: [this.limits.statusesPerDay, 'statuses'], group: [this.limits.groupsPerDay, 'new groups'], member: [this.limits.groupAddsPerDay, 'people added to groups'] }[action] as [number, string];
+    if (done.length + count > max) {
+      // no use in waiting when it would not fit in a whole day either
+      const freeAt = count <= max ? done[done.length + count - max - 1]! + DAY : 0;
+      throw new SendBlockedError('DAILY_LIMIT', `This line reached its limit of ${max} ${what} per day.`, ...(freeAt ? [freeAt - now] : []));
     }
     return true;
   }
 
   /** A status was posted or a group created. */
-  recordAction(lineId: string, action: GuardedAction, now = Date.now()): void {
+  recordAction(lineId: string, action: GuardedAction, count = 1, now = Date.now()): void {
     const s = this._state(lineId);
-    s.actions[action].push(now);
+    for (let i = 0; i < count; i++) s.actions[action].push(now);
     s.lastSendAt = now;
   }
 
@@ -440,7 +444,7 @@ export class SendGuard {
         lastIn: Object.fromEntries([...s.lastIn].filter(([, t]) => now - t < this.limits.replyWindowMs)),
         restrictedUntil: s.restrictedUntil,
         cooldownUntil: s.cooldownUntil,
-        actions: { status: s.actions.status.filter((t) => now - t < DAY), group: s.actions.group.filter((t) => now - t < DAY) }
+        actions: { status: s.actions.status.filter((t) => now - t < DAY), group: s.actions.group.filter((t) => now - t < DAY), member: s.actions.member.filter((t) => now - t < DAY) }
       };
     }
     return { v: 1, at: now, lines };
@@ -457,7 +461,7 @@ export class SendGuard {
       s.lastIn = new Map(Object.entries(d.lastIn || {}));
       s.restrictedUntil = Number(d.restrictedUntil) || 0;
       s.cooldownUntil = Number(d.cooldownUntil) || 0;
-      for (const action of ['status', 'group'] as const) {
+      for (const action of ['status', 'group', 'member'] as const) {
         s.actions[action] = (d.actions?.[action] || []).filter((t) => now - t < DAY).sort((a, b) => a - b);
       }
       n++;

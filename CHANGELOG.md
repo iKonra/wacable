@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0 — unreleased
+
+What people use WhatsApp for in 2026, in one line each, and testable without a
+phone. Tested engine to engine and against vectors made with Baileys 7.3.0; not
+yet with real phones.
+
+- **New — polls**: `line.sendPoll()`. Votes arrive decrypted in `pollVote` with
+  the running count, `line.poll()` has it at any time, and it survives restarts.
+- **New — events**: `line.sendEvent()`, `eventAnswer` and `line.event()`.
+- **New — scheduled messages**: `line.schedule()`, `unschedule()` and
+  `scheduled()`. WhatsApp posts them, even with your process off. The ones other
+  people schedule now reach `message` at their time; before, they arrived
+  unreadable.
+- **New — usernames**: `line.send('@name', …)` and `line.findUser()`.
+- **New — `react()`, `edit()`, `delete()`, `pin()`, `unpin()`**, and the events
+  `reaction`, `messageEdited` and `messageDeleted`.
+- **New — managing groups**: `groups()`, `groupInfo()`, `addToGroup()`,
+  `removeFromGroup()`, `makeAdmin()`, `removeAdmin()`, `renameGroup()`,
+  `describeGroup()`, `joinGroup()`, `leaveGroup()`, and `groupMembers` to
+  welcome whoever joins. SendGuard allows adding 50 people a day.
+- **Changed — reactions, edits, deletions, pins and votes no longer arrive as
+  `message`.** A bot that answered every message also answered a thumbs up or a
+  deletion. If you read `msg.message.reactionMessage` there, use the new events;
+  the raw `messages` event still has everything.
+- **New in `@ikonra/wacable/testing`**: people vote, answer events, react, edit,
+  delete, join and leave groups, and have usernames; `wa.postScheduled()`.
+
 ## 0.4.0 — 2026-12-22
 
 - **New — try it with npx**: `npx @ikonra/wacable` links a phone (QR, or a code

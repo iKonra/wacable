@@ -47,17 +47,26 @@ keys are behind, and some messages would not decrypt.
 | `sock.sendMessage('status@broadcast', …, { statusJidList })` | `line.postStatus(content, { to })` |
 | `messages.upsert` with `remoteJid: 'status@broadcast'` | `line.on('statusPosted', …)`, `line.statuses()` |
 | `sock.groupCreate(subject, jids)` | `line.createGroup(subject, phones)` |
-| `sock.groupMetadata(jid)` and the rest | `line.socket?.groupMetadata(jid)` |
+| `sock.groupMetadata`, `groupParticipantsUpdate`, `groupAcceptInvite` | `line.groupInfo`, `addToGroup` / `removeFromGroup` / `makeAdmin`, `joinGroup` |
+| `sock.sendMessage(jid, { poll })`, and decrypting the votes | `line.sendPoll(chat, question, options)`, `line.on('pollVote', …)` |
+| `sock.sendMessage(jid, { event })` | `line.sendEvent(chat, { name, start })`, `line.on('eventAnswer', …)` |
+| `{ react }`, `{ edit }`, `{ delete }`, `{ pin }` | `line.react`, `edit`, `delete`, `pin` |
+| `messages.upsert` with a reaction, an edit or a deletion inside | `line.on('reaction' …)`, `'messageEdited'`, `'messageDeleted'`; they are not `message` |
+| `group-participants.update` | `line.on('groupMembers', …)` |
+| scheduled messages | `line.schedule(chat, content, date)`, `unschedule`, `scheduled` |
+| usernames | `line.send('@name', …)`, `line.findUser('@name', { key })` |
+| anything else | `line.socket` |
 
 `line.send()` shows "typing…" before each message. Pass `{ typing: false }` to
 skip it.
 
 ## What you would miss
 
-- **New features come later.** The engine is based on 7.0.1; what Baileys
-  added afterwards is not here unless the changelog says so.
-- **Managing groups, communities, newsletters and profiles has no API of its
-  own.** They are reachable on `line.socket`, without a stability promise.
+- **Breadth.** Baileys 7.3.0 also has buttons and lists, group status, sticker
+  packs, sharing group history, voting in polls and member labels. wacable does
+  not. The engine is based on 7.0.1 plus what the changelog lists.
+- **Communities, newsletters and profiles have no API of their own.** They are
+  reachable on `line.socket`, without a stability promise.
 - **History.** wacable does not ask for the full chat history.
 - **Community.** Baileys has far more users, answers and examples.
 

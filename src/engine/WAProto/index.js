@@ -35561,6 +35561,7 @@ export const proto = $root.proto = (() => {
         Message.prototype.pollCreationMessageV5 = null;
         Message.prototype.newsletterFollowerInviteMessageV2 = null;
         Message.prototype.pollResultSnapshotMessageV3 = null;
+        Message.prototype.conditionalRevealMessage = null;
 
         let $oneOfFields;
 
@@ -36331,6 +36332,8 @@ export const proto = $root.proto = (() => {
                 $root.proto.Message.NewsletterFollowerInviteMessage.encode(m.newsletterFollowerInviteMessageV2, w.uint32(906).fork()).ldelim();
             if (m.pollResultSnapshotMessageV3 != null && Object.hasOwnProperty.call(m, "pollResultSnapshotMessageV3"))
                 $root.proto.Message.PollResultSnapshotMessage.encode(m.pollResultSnapshotMessageV3, w.uint32(914).fork()).ldelim();
+            if (m.conditionalRevealMessage != null && Object.hasOwnProperty.call(m, "conditionalRevealMessage"))
+                $root.proto.Message.ConditionalRevealMessage.encode(m.conditionalRevealMessage, w.uint32(962).fork()).ldelim();
             return w;
         };
 
@@ -36721,6 +36724,10 @@ export const proto = $root.proto = (() => {
                     }
                 case 114: {
                         m.pollResultSnapshotMessageV3 = $root.proto.Message.PollResultSnapshotMessage.decode(r, r.uint32());
+                        break;
+                    }
+                case 120: {
+                        m.conditionalRevealMessage = $root.proto.Message.ConditionalRevealMessage.decode(r, r.uint32());
                         break;
                     }
                 default:
@@ -37208,6 +37215,11 @@ export const proto = $root.proto = (() => {
                     throw TypeError(".proto.Message.pollResultSnapshotMessageV3: object expected");
                 m.pollResultSnapshotMessageV3 = $root.proto.Message.PollResultSnapshotMessage.fromObject(d.pollResultSnapshotMessageV3);
             }
+            if (d.conditionalRevealMessage != null) {
+                if (typeof d.conditionalRevealMessage !== "object")
+                    throw TypeError(".proto.Message.conditionalRevealMessage: object expected");
+                m.conditionalRevealMessage = $root.proto.Message.ConditionalRevealMessage.fromObject(d.conditionalRevealMessage);
+            }
             return m;
         };
 
@@ -37689,6 +37701,9 @@ export const proto = $root.proto = (() => {
                 d.pollResultSnapshotMessageV3 = $root.proto.Message.PollResultSnapshotMessage.toObject(m.pollResultSnapshotMessageV3, o);
                 if (o.oneofs)
                     d._pollResultSnapshotMessageV3 = "pollResultSnapshotMessageV3";
+            }
+            if (m.conditionalRevealMessage != null && m.hasOwnProperty("conditionalRevealMessage")) {
+                d.conditionalRevealMessage = $root.proto.Message.ConditionalRevealMessage.toObject(m.conditionalRevealMessage, o);
             }
             return d;
         };
@@ -57959,6 +57974,101 @@ export const proto = $root.proto = (() => {
             values[valuesById[1] = "TEXT"] = 1;
             values[valuesById[2] = "IMAGE"] = 2;
             return values;
+        })();
+
+        // Added by hand from WhatsApp's schema (newer than the generated file): scheduled messages.
+        Message.ConditionalRevealMessage = (function() {
+
+            function ConditionalRevealMessage(p) {
+                if (p)
+                    for (var ks = Object.keys(p), i = 0; i < ks.length; ++i)
+                        if (p[ks[i]] != null)
+                            this[ks[i]] = p[ks[i]];
+            }
+
+            ConditionalRevealMessage.prototype.encPayload = null;
+            ConditionalRevealMessage.prototype.encIv = null;
+            ConditionalRevealMessage.prototype.conditionalRevealMessageType = null;
+            ConditionalRevealMessage.prototype.revealKeyId = null;
+
+            ConditionalRevealMessage.create = function create(properties) {
+                return new ConditionalRevealMessage(properties);
+            };
+
+            ConditionalRevealMessage.encode = function encode(m, w) {
+                if (!w)
+                    w = $Writer.create();
+                if (m.encPayload != null && Object.hasOwnProperty.call(m, "encPayload"))
+                    w.uint32(10).bytes(m.encPayload);
+                if (m.encIv != null && Object.hasOwnProperty.call(m, "encIv"))
+                    w.uint32(18).bytes(m.encIv);
+                if (m.conditionalRevealMessageType != null && Object.hasOwnProperty.call(m, "conditionalRevealMessageType"))
+                    w.uint32(24).int32(m.conditionalRevealMessageType);
+                if (m.revealKeyId != null && Object.hasOwnProperty.call(m, "revealKeyId"))
+                    w.uint32(34).string(m.revealKeyId);
+                return w;
+            };
+
+            ConditionalRevealMessage.decode = function decode(r, l, e) {
+                if (!(r instanceof $Reader))
+                    r = $Reader.create(r);
+                var c = l === undefined ? r.len : r.pos + l, m = new $root.proto.Message.ConditionalRevealMessage();
+                while (r.pos < c) {
+                    var t = r.uint32();
+                    if (t === e)
+                        break;
+                    switch (t >>> 3) {
+                    case 1: { m.encPayload = r.bytes(); break; }
+                    case 2: { m.encIv = r.bytes(); break; }
+                    case 3: { m.conditionalRevealMessageType = r.int32(); break; }
+                    case 4: { m.revealKeyId = r.string(); break; }
+                    default:
+                        r.skipType(t & 7);
+                        break;
+                    }
+                }
+                return m;
+            };
+
+            ConditionalRevealMessage.fromObject = function fromObject(d) {
+                if (d instanceof $root.proto.Message.ConditionalRevealMessage)
+                    return d;
+                var m = new $root.proto.Message.ConditionalRevealMessage();
+                ["encPayload", "encIv"].forEach(function (f) {
+                    if (d[f] == null)
+                        return;
+                    if (typeof d[f] === "string")
+                        $util.base64.decode(d[f], m[f] = $util.newBuffer($util.base64.length(d[f])), 0);
+                    else if (d[f].length >= 0)
+                        m[f] = d[f];
+                });
+                if (d.conditionalRevealMessageType != null)
+                    m.conditionalRevealMessageType = d.conditionalRevealMessageType === "SCHEDULED_MESSAGE" ? 1 : d.conditionalRevealMessageType | 0;
+                if (d.revealKeyId != null)
+                    m.revealKeyId = String(d.revealKeyId);
+                return m;
+            };
+
+            ConditionalRevealMessage.toObject = function toObject(m, o) {
+                if (!o)
+                    o = {};
+                var d = {};
+                ["encPayload", "encIv"].forEach(function (f) {
+                    if (m[f] != null && m.hasOwnProperty(f))
+                        d[f] = o.bytes === String ? $util.base64.encode(m[f], 0, m[f].length) : o.bytes === Array ? Array.prototype.slice.call(m[f]) : m[f];
+                });
+                if (m.conditionalRevealMessageType != null && m.hasOwnProperty("conditionalRevealMessageType"))
+                    d.conditionalRevealMessageType = o.enums === String && m.conditionalRevealMessageType === 1 ? "SCHEDULED_MESSAGE" : m.conditionalRevealMessageType;
+                if (m.revealKeyId != null && m.hasOwnProperty("revealKeyId"))
+                    d.revealKeyId = m.revealKeyId;
+                return d;
+            };
+
+            ConditionalRevealMessage.prototype.toJSON = function toJSON() {
+                return this.constructor.toObject(this, $protobuf.util.toJSONOptions);
+            };
+
+            return ConditionalRevealMessage;
         })();
 
         Message.PollCreationMessage = (function() {

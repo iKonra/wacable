@@ -41,9 +41,11 @@ import { SendBlockedError, type GuardedAction, type SendGuard, type SendCheckCon
 import { GuardStore, GUARD_FILE } from '../send/guard-store';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
-import { assertTransport, timestampMs, toJid, type BlocklistUpdate, type CallEvent, type Connection, type CreatedGroup, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type StatusStyle, type Transport, type WaMessage } from '../transport/transport';
-import { AckTracker, Chat, matches, waitFor, type MessageMatcher, type WaitOptions } from './automation';
+import { assertTransport, timestampMs, toJid, type BlocklistUpdate, type CallEvent, type Connection, type CreatedGroup, type GroupInfo, type GroupMembersUpdate, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type StatusStyle, type Transport, type WaMessage } from '../transport/transport';
+import { AckError, AckTracker, Chat, SentMessage, TimeoutError, contentOf, matches, textOf, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { STATUS_JID, STATUS_TTL_MS, StatusStore, toStatus, toStatusDeleted, type StatusDeleted, type StatusUpdate } from './statuses';
+import { Interactions, INTERACTIONS_FILE, type EventAnswer, type EventState, type Person, type PollState, type ScheduledMessage } from './interactions';
+import { JsonFile } from '../util/json-file';
 import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
 import { createNativeTransport } from '../transport/native';
@@ -158,6 +160,42 @@ export interface CreateGroupOptions {
   wait?: number | boolean;
 }
 
+/** What `sendPoll()`, `sendEvent()` and `schedule()` share with `send()`. */
+export type ExtraSendOptions = Pick<SendOptions, 'wait' | 'force' | 'guard' | 'sendOptions'>;
+
+export interface PollOptions extends ExtraSendOptions {
+  /** people can choose more than one option (default false) */
+  multiple?: boolean;
+}
+
+export interface EventDetails {
+  name: string;
+  start: Date;
+  end?: Date;
+  description?: string;
+  /** a place name, or a point on the map */
+  location?: string | { name?: string; address?: string; latitude: number; longitude: number };
+  /** adds a WhatsApp call link */
+  call?: 'audio' | 'video';
+  /** people may bring guests */
+  guests?: boolean;
+  /** remind those invited this many minutes before */
+  remindMinutes?: number;
+}
+
+/** Someone reacted to a message; `emoji` null means they took the reaction back. */
+export interface ReactionEvent { chat: string; from: Person; emoji: string | null; to: MessageKey; msg: WaMessage }
+/** Someone edited a message. `message` has its key and the new content. */
+export interface EditEvent { chat: string; from: Person; id: string; text: string | undefined; message: WaMessage }
+/** Someone deleted a message for everybody. `original` is there if this process saw it in the last 24 h. */
+export interface DeleteEvent { chat: string; by: Person; id: string; original?: WaMessage }
+/** Someone voted; `options` is their whole current choice, empty when they took it back. */
+export interface PollVoteEvent { poll: PollState; voter: Person; options: string[]; msg: WaMessage }
+export interface EventAnswerEvent { event: EventState; from: Person; response: EventAnswer; msg: WaMessage }
+
+/** Who was added, and who was not and why (usually `403`, their privacy settings). */
+export interface AddedMembers { added: string[]; notAdded: Array<{ id: string; code: string }> }
+
 export interface MessageContext {
   /** it comes from the journal: an earlier attempt did not finish */
   replay: boolean;
@@ -186,6 +224,14 @@ export interface LineEvents {
   close: [info: { reason: CloseReason; info: CloseInfo; retryInMs: number | null }];
   message: [msg: WaMessage, ctx: MessageContext];
   messages: [upsert: MessagesUpsert];
+  /** these do not arrive as `message` */
+  reaction: [info: ReactionEvent];
+  messageEdited: [info: EditEvent];
+  messageDeleted: [info: DeleteEvent];
+  pollVote: [info: PollVoteEvent];
+  eventAnswer: [info: EventAnswerEvent];
+  /** people joined, left or changed role in a group */
+  groupMembers: [update: GroupMembersUpdate];
   /** a contact posted a status (they do not arrive as `message`) */
   statusPosted: [status: StatusUpdate];
   /** a contact deleted a status before it expired */
@@ -210,7 +256,16 @@ export interface LineEvents {
 }
 
 type LineError = Error & { code?: string };
-type OptionalMethod = 'updateBlock' | 'fetchBlocklist' | 'rejectCall' | 'downloadMedia' | 'postStatus' | 'deleteStatus' | 'createGroup' | 'setGroupDescription' | 'groupInviteCode';
+type OptionalMethod = 'updateBlock' | 'fetchBlocklist' | 'rejectCall' | 'downloadMedia' | 'postStatus' | 'deleteStatus' | 'createGroup' | 'setGroupDescription' | 'groupInviteCode'
+  | 'groups' | 'groupInfo' | 'updateGroupMembers' | 'renameGroup' | 'leaveGroup' | 'joinGroup' | 'unschedule' | 'findUsername';
+
+/** Content that is about another message or the chat, not something said to the bot. */
+const NOT_A_MESSAGE = ['protocolMessage', 'pinInChatMessage', 'keepInChatMessage', 'albumMessage', 'secretEncryptedMessage', 'encReactionMessage', 'messageHistoryBundle', 'messageHistoryNotice'] as const;
+const PROTOCOL = { revoke: 0, edit: 14, unschedule: 32 };
+/** The server's answer when a chat has too many scheduled messages. */
+const SCHEDULE_LIMIT = '419';
+const POLL_OPTIONS = { min: 2, max: 12 };
+const lineError = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
 /** WhatsApp's limit for a group name. */
 const MAX_SUBJECT = 100;
@@ -226,6 +281,8 @@ export function reportHandlerFailure(emitter: EventEmitter<any>, error: Error, e
   if (event === 'warn' || emitter.listenerCount('warn') === 0) process.nextTick(() => { throw error; });
   else warn({ code: 'HANDLER_FAILED', event, error });
 }
+
+const idOf = (msg: string | WaMessage | undefined): string => (typeof msg === 'string' ? msg : msg?.key?.id ?? '');
 
 export class Line extends EventEmitter<LineEvents> {
   id: string;
@@ -274,6 +331,10 @@ export class Line extends EventEmitter<LineEvents> {
   private _guardStore: GuardStore | null = null;
   private _restriction: RestrictionUpdate | null = null;
   private _statuses = new StatusStore();
+  /** polls, events and scheduled messages, saved next to the session */
+  private _interactions: Interactions;
+  private _interactionsFile: JsonFile;
+  private _usernames = new Map<string, { id: string; at: number }>();
   /** messages already handed over: a drop before our receipt got out makes WhatsApp deliver them again */
   private _seen = new Set<string>();
   private _skipped = { count: 0, oldestAt: 0, timer: null as NodeJS.Timeout | null };
@@ -307,6 +368,9 @@ export class Line extends EventEmitter<LineEvents> {
     this.callOptions = calls;
     this._stable = new StableTimer({ onStable: () => { this.attempts = 0; } });
     this._meta = this._readMeta();
+    this._interactions = new Interactions(() => this._interactionsFile.touch());
+    this._interactionsFile = new JsonFile({ file: path.join(authDir, INTERACTIONS_FILE), delayMs: 1000, snapshot: () => this._interactions.snapshot(), logger: this.logger });
+    this._interactionsFile.load((data) => this._interactions.restore(data));
     if (sendGuard && persistSendGuard) {
       this._guardStore = new GuardStore({ file: path.join(authDir, GUARD_FILE), lineId: this.id, guard: sendGuard, logger });
       this._guardStore.load();
@@ -421,7 +485,7 @@ export class Line extends EventEmitter<LineEvents> {
       if (this._ack) this._ack.acked(id);
       if (id) this.acks.note(id, error ? null : 'server_ack', error);
       if (error) {
-        if (this.sendGuard) this.sendGuard.noteServerRejection(this.id, error);
+        if (this.sendGuard && error !== SCHEDULE_LIMIT) this.sendGuard.noteServerRejection(this.id, error);
         this._guardStore?.touch();
         this.emit('rejected', { id, code: error });
       }
@@ -431,6 +495,21 @@ export class Line extends EventEmitter<LineEvents> {
       if (!receipt || !receipt.id) return;
       this.acks.note(receipt.id, receipt.status);
       this.emit('receipt', receipt);
+    }));
+    conn.on('groupMembers', live((update: GroupMembersUpdate) => {
+      // whoever joins expects a welcome: the bot may write in that group
+      if (update.action === 'add') this.sendGuard?.recordIncoming(this.id, update.group);
+      this.emit('groupMembers', update);
+    }));
+    conn.on('reveal', live(({ keyId, key, at }: { keyId: string; key: string; at?: number }) => {
+      const held = this._interactions.release(keyId, key);
+      if (held) this._reveal(held, key, at);
+    }));
+    conn.on('scheduledPost', live(({ keyId, ok, status }: { keyId: string; ok: boolean; status: string }) => {
+      const s = this._interactions.scheduledByKey(keyId);
+      if (!s) return;
+      this._interactions.dropScheduled(s.id);
+      if (!ok) this.emit('warn', { code: 'SCHEDULED_FAILED', id: s.id, chat: s.chat, status });
     }));
     conn.on('call', live((call: CallEvent) => { void this._onCall(call); }));
     this._wireCalls(conn);
@@ -533,7 +612,8 @@ export class Line extends EventEmitter<LineEvents> {
         }
         this._setState('logged_out');
         if (this.clearAuthOnLogout && this._auth) {
-          await this._guardStore?.discard();
+          await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard()]);
+          this._interactions.restore({ v: 1 });
           await this._auth.clear().catch(() => {});
         }
         this._meta = {};
@@ -582,9 +662,19 @@ export class Line extends EventEmitter<LineEvents> {
     for (const msg of (up && up.messages) || []) {
       if (!msg || !msg.key) continue;
       if (msg.key.remoteJid === STATUS_JID) { this._onStatus(msg); continue; }
+      const c = contentOf(msg);
+      const sealed = c?.conditionalRevealMessage;
+      if (sealed) {
+        // scheduled by its author: it can be read when its time comes
+        if (!msg.key.fromMe) this._hold(msg, sealed);
+        continue;
+      }
+      const deleted = c?.protocolMessage?.type === PROTOCOL.revoke ? this.messageStore.get({ ...msg.key, id: c.protocolMessage.key?.id }) : undefined;
       this.messageStore.put(msg);
+      this._interactions.remember(msg);
       const chat = msg.key.remoteJid || '';
       if (msg.key.fromMe) {
+        if (c?.pollUpdateMessage || c?.encEventResponseMessage) void this._onAnswer(msg);
         // Sent from the phone or another client: counts for the line's caps too.
         if (live && this.sendGuard && !this._ownIds.has(msg.key.id || '')) {
           this.sendGuard.recordSend({ lineId: this.id, chat, kind: kindOf(msg.message), external: true });
@@ -599,10 +689,110 @@ export class Line extends EventEmitter<LineEvents> {
       if (this.sendGuard) this.sendGuard.recordIncoming(this.id, chat, offline ? sentAt : Date.now());
       this._guardStore?.touch();
       if (this.naturalness) this.naturalness.recordIncoming(this.id, chat);
+      if (this._onInteraction(msg, deleted)) continue;
       if (offline && Date.now() - sentAt >= this.offlineMaxAgeMs) { this._noteSkipped(sentAt); continue; }
       if (this.journal) this.journal.add(this.id, msg);
       this.emit('message', msg, { replay: false, offline, done: (part) => this.journal && this.journal.done(this.id, msg.key.id, part) });
     }
+  }
+
+  private _person(msg: WaMessage): Person {
+    const { fromMe, participant, participantAlt, remoteJid, remoteJidAlt } = msg.key;
+    const jids = fromMe ? [this.me?.id] : participant ? [participant, participantAlt] : [remoteJid, remoteJidAlt];
+    const pn = jids.find((j) => j?.endsWith('@s.whatsapp.net'));
+    return { id: jids[0] ?? '', ...(pn ? { phone: pn.split(/[:@]/)[0]! } : {}), ...(msg.pushName ? { name: msg.pushName } : {}) };
+  }
+
+  /** Votes, reactions, edits, deletions… True if the message was one of those. */
+  private _onInteraction(msg: WaMessage, deleted?: Record<string, any>): boolean {
+    const c = contentOf(msg);
+    if (!c) return false;
+    const chat = msg.key.remoteJid ?? '';
+    if (c.pollUpdateMessage || c.encEventResponseMessage) {
+      void this._onAnswer(msg);
+      return true;
+    }
+    if (c.reactionMessage) {
+      this.emit('reaction', { chat, from: this._person(msg), emoji: c.reactionMessage.text || null, to: c.reactionMessage.key ?? {}, msg });
+      return true;
+    }
+    const p = c.protocolMessage;
+    const id: string | undefined = p?.key?.id;
+    if (id && p.type === PROTOCOL.revoke) {
+      this.emit('messageDeleted', { chat, by: this._person(msg), id, ...(deleted ? { original: { key: { ...msg.key, ...p.key, remoteJid: chat }, message: deleted } } : {}) });
+    } else if (id && p.type === PROTOCOL.edit) {
+      this._onEdit(msg, id, p.editedMessage);
+    } else if (id && p.type === PROTOCOL.unschedule) {
+      this._interactions.dropHeld(id, msg.key);
+    } else if (c.secretEncryptedMessage) {
+      void this._onSealedEdit(msg, c.secretEncryptedMessage.targetMessageKey?.id);
+    }
+    return NOT_A_MESSAGE.some((k) => c[k]);
+  }
+
+  private _onEdit(msg: WaMessage, id: string, content: Record<string, any> | null | undefined): void {
+    const message: WaMessage = { ...msg, key: { ...msg.key, id }, message: content ?? null };
+    this.emit('messageEdited', { chat: msg.key.remoteJid ?? '', from: this._person(msg), id, text: textOf(message), message });
+  }
+
+  private async _onSealedEdit(msg: WaMessage, id: string | undefined): Promise<void> {
+    const secret = this.messageStore.get({ ...msg.key, id })?.messageContextInfo?.messageSecret;
+    if (!id || !secret || !this._conn?.openAnswer) return;
+    const opened = await this._conn.openAnswer(msg, { id, secret: Buffer.from(secret), author: msg.key }).catch(() => null);
+    if (opened?.edited) this._onEdit(msg, id, opened.edited);
+  }
+
+  private async _onAnswer(msg: WaMessage): Promise<void> {
+    const c = contentOf(msg)!;
+    const vote = c.pollUpdateMessage;
+    const id: string | undefined = (vote?.pollCreationMessageKey ?? c.encEventResponseMessage?.eventCreationMessageKey)?.id;
+    const chat = msg.key.remoteJid ?? '';
+    const o = this._interactions.original(id);
+    // an answer to something sent before the device was linked cannot be read
+    if (!id || !o || (o.chat.endsWith('@g.us') && o.chat !== chat) || !this._conn?.openAnswer) {
+      this.emit('warn', { code: 'ANSWER_UNREADABLE', chat, id, reason: 'unknown' });
+      return;
+    }
+    let opened: Awaited<ReturnType<NonNullable<Connection['openAnswer']>>> = null;
+    try { opened = await this._conn.openAnswer(msg, { id, secret: Buffer.from(o.secret, 'base64'), author: o.author }); } catch (err) { this.logger.warn({ err, lineId: this.id }, 'could not open an answer'); }
+    if (!opened || !(vote ? opened.options : opened.response)) {
+      this.emit('warn', { code: 'ANSWER_UNREADABLE', chat, id, reason: 'decrypt' });
+      return;
+    }
+    const who = this._person(msg);
+    const at = Number(vote?.senderTimestampMs ?? 0) || opened.at || timestampMs(msg.messageTimestamp) || Date.now();
+    if (!this._interactions.answer(o, who, at, vote ? { hashes: opened.options! } : { response: opened.response! })) return;
+    if (vote) {
+      const poll = this._interactions.poll(id);
+      if (poll) this.emit('pollVote', { poll, voter: who, options: poll.options.filter((x) => x.voters.some((v) => (v.phone ?? v.id) === (who.phone ?? who.id))).map((x) => x.name), msg });
+    } else {
+      const event = this._interactions.event(id);
+      if (event) this.emit('eventAnswer', { event, from: who, response: opened.response!, msg });
+    }
+  }
+
+  private _hold(msg: WaMessage, sealed: Record<string, any>): void {
+    const { revealKeyId, encIv, encPayload } = sealed;
+    if (!revealKeyId || !encIv?.length || !encPayload?.length) return;
+    const secret = msg.message?.messageContextInfo?.messageSecret;
+    const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64');
+    const held = { key: msg.key, pushName: msg.pushName ?? null, encIv: b64(encIv), encPayload: b64(encPayload), ...(secret?.length ? { secret: b64(secret) } : {}), at: Date.now() };
+    const key = this._interactions.hold(revealKeyId, held);
+    void this._interactionsFile.flush(); // WhatsApp will not deliver it again
+    if (key) this._reveal(held, key);
+  }
+
+  /** The time of a message somebody scheduled came: from here on it is a message like any other. */
+  private _reveal(held: { key: MessageKey; pushName?: string | null; encIv: string; encPayload: string; secret?: string }, key: string, at = Date.now()): void {
+    const bytes = (s: string) => Buffer.from(s, 'base64');
+    let message: Record<string, any> | undefined;
+    try {
+      message = this._conn?.openScheduled?.({ encIv: bytes(held.encIv), encPayload: bytes(held.encPayload), ...(held.secret ? { secret: bytes(held.secret) } : {}) }, bytes(key));
+    } catch (err) {
+      this.logger.warn({ err, lineId: this.id }, 'could not open a scheduled message');
+    }
+    if (!message) { this.emit('warn', { code: 'SCHEDULED_UNREADABLE', id: held.key.id, chat: held.key.remoteJid }); return; }
+    this._onMessages({ type: 'notify', messages: [{ key: held.key, message, messageTimestamp: Math.floor(at / 1000), ...(held.pushName ? { pushName: held.pushName } : {}) }] });
   }
 
   private _firstTime(msg: WaMessage): boolean {
@@ -700,9 +890,9 @@ export class Line extends EventEmitter<LineEvents> {
       err.code = 'LINE_OFFLINE';
       throw err;
     }
-    const jid = toJid(chat);
+    const jid = chat.startsWith('@') ? await this._byUsername(chat) : toJid(chat);
     const kind = kindOf(content);
-    const text: string | undefined = content.text != null ? content.text : content.caption;
+    const text: string | undefined = content.text ?? content.caption ?? content.poll?.name ?? content.event?.name;
 
     if (this.naturalness && !force && kind !== 'sticker') {
       const warnings = this.naturalness.check({ lineId: this.id, chat: jid, kind, text });
@@ -739,20 +929,163 @@ export class Line extends EventEmitter<LineEvents> {
       if (this._ownIds.size > 2000) this._ownIds.delete(this._ownIds.values().next().value as string);
       if (this._ack) this._ack.sent(id);
     }
-    if (msg) this.messageStore.put(msg);
+    if (msg) { this.messageStore.put(msg); this._interactions.remember(msg); }
   }
 
   /** Runs something SendGuard caps by day, in the line's queue. It counts only if it worked. */
-  private _act<T>(action: GuardedAction, method: OptionalMethod, wait: number | boolean, fn: (conn: Connection) => Promise<T>): Promise<T> {
+  private _act<T>(action: GuardedAction, method: OptionalMethod, wait: number | boolean, fn: (conn: Connection) => Promise<T>, count = 1): Promise<T> {
     const run = async () => {
       const conn = this._openConn(method);
-      this.sendGuard?.checkAction({ lineId: this.id, action, connectedAt: this.connectedAt, linkedAt: this.linkedAt });
+      this.sendGuard?.checkAction({ lineId: this.id, action, count, connectedAt: this.connectedAt, linkedAt: this.linkedAt });
       const result = await fn(conn);
-      this.sendGuard?.recordAction(this.id, action);
+      this.sendGuard?.recordAction(this.id, action, count);
       this._guardStore?.touch();
       return result;
     };
     return this._waitingOut(wait, async () => (this.sendGuard ? this.sendGuard.enqueue(this.id, run) : run()));
+  }
+
+  // ---- polls and events ---------------------------------------------------
+
+  /**
+   * Sends a poll. Votes arrive decrypted in `pollVote`, and `poll(id)` has the
+   * count at any time, also after a restart.
+   */
+  sendPoll(chat: string, question: string, options: string[], { multiple = false, ...opts }: PollOptions = {}): Promise<WaMessage | undefined> {
+    const name = String(question ?? '').trim();
+    if (!name) throw new TypeError('sendPoll: the poll needs a question');
+    if (!Array.isArray(options)) throw new TypeError('sendPoll: options must be a list of texts');
+    const values = options.map((o) => String(o).trim());
+    if (values.length < POLL_OPTIONS.min || values.length > POLL_OPTIONS.max) throw new TypeError(`sendPoll: a poll has ${POLL_OPTIONS.min} to ${POLL_OPTIONS.max} options`);
+    if (values.some((v) => !v) || new Set(values).size !== values.length) throw new TypeError('sendPoll: options must be different and not empty');
+    return this.send(chat, { poll: { name, values, selectableCount: multiple ? 0 : 1 } }, opts);
+  }
+
+  /** The count of a poll this line sent or received (its message or id). The last 500 polls and events are kept. */
+  poll(poll: string | WaMessage | undefined): PollState | undefined { return this._interactions.poll(idOf(poll)); }
+
+  /** Invites to an event. Answers arrive in `eventAnswer`; `event(id)` has who goes. */
+  sendEvent(chat: string, details: EventDetails, opts: ExtraSendOptions = {}): Promise<WaMessage | undefined> {
+    const { name, start, end, description, location, call, guests, remindMinutes } = details ?? {};
+    if (!name?.trim()) throw new TypeError('sendEvent: the event needs a name');
+    const valid = (d: unknown): d is Date => d instanceof Date && !Number.isNaN(d.getTime());
+    if (!valid(start) || (end !== undefined && !valid(end))) throw new TypeError('sendEvent: start and end are Date objects');
+    if (end && end <= start) throw new TypeError('sendEvent: the event ends before it starts');
+    if (remindMinutes !== undefined && !(remindMinutes >= 0)) throw new TypeError('sendEvent: remindMinutes is 0 or more');
+    const place = typeof location === 'string' ? { name: location }
+      : location && { name: location.name, address: location.address, degreesLatitude: location.latitude, degreesLongitude: location.longitude };
+    return this.send(chat, {
+      event: {
+        name: name.trim(), startDate: start, ...(end ? { endDate: end } : {}), ...(description ? { description } : {}), ...(place ? { location: place } : {}),
+        ...(call ? { call } : {}), extraGuestsAllowed: !!guests, ...(remindMinutes !== undefined ? { reminderOffsetSec: Math.round(remindMinutes * 60) } : {})
+      }
+    }, opts);
+  }
+
+  /** Who answered an event this line sent or received. */
+  event(event: string | WaMessage | undefined): EventState | undefined { return this._interactions.event(idOf(event)); }
+
+  // ---- scheduled messages -------------------------------------------------
+
+  /**
+   * Leaves a text, an image or a video with WhatsApp, to be posted at `when`
+   * even if this process is not running then.
+   */
+  async schedule(chat: string, content: string | Record<string, any>, when: Date, { sendOptions, ...opts }: ExtraSendOptions = {}): Promise<ScheduledMessage> {
+    if (!(when instanceof Date) || !(when.getTime() > Date.now())) throw new TypeError('schedule: when must be a Date in the future');
+    const body = typeof content === 'string' ? { text: content } : content;
+    if (!['text', 'image', 'video'].some((k) => body?.[k]) || body.viewOnce) throw new TypeError('schedule: only a text, an image or a video can be scheduled');
+    this._openConn('unschedule'); // a transport that cannot schedule would send it now
+    const seconds = Math.floor(when.getTime() / 1000);
+    const msg = await this.send(chat, body, { ...opts, typing: false, sendOptions: { ...sendOptions, scheduledTimestamp: seconds } });
+    const id = msg?.key.id;
+    if (!id) throw new Error('The transport returned no message');
+    const text = body.text ?? body.caption;
+    this._interactions.addScheduled({ id, chat: msg.key.remoteJid ?? toJid(chat), at: seconds * 1000, confirmed: false, revealKeyId: String(msg.revealKeyId), participant: msg.key.participant ?? null, ...(text != null ? { text: String(text) } : {}) });
+    try {
+      await new SentMessage(this, msg).waitForAck('server_ack', { timeout: 20_000 });
+      this._interactions.confirmScheduled(id);
+    } catch (err) {
+      if (!(err instanceof TimeoutError)) {
+        this._interactions.dropScheduled(id);
+        throw err instanceof AckError && err.serverError === SCHEDULE_LIMIT ? lineError('SCHEDULE_LIMIT', 'This chat already has as many scheduled messages as WhatsApp allows') : err;
+      }
+    }
+    const { revealKeyId: _key, participant: _p, ...scheduled } = this._interactions.getScheduled(id) ?? { id, chat, at: seconds * 1000, confirmed: true, revealKeyId: '' };
+    return scheduled;
+  }
+
+  /** What this line scheduled and has not been posted yet, soonest first. Not what was scheduled from the phone. */
+  scheduled(): ScheduledMessage[] { return this._interactions.listScheduled(); }
+
+  /** Cancels a message scheduled with `schedule()`. */
+  async unschedule(scheduled: string | Pick<ScheduledMessage, 'id'>): Promise<void> {
+    const id = typeof scheduled === 'string' ? scheduled : scheduled?.id;
+    const s = this._interactions.getScheduled(id);
+    if (!s || s.at <= Date.now()) throw lineError('NOT_SCHEDULED', 'This line has no pending scheduled message with that id');
+    await this._openConn('unschedule').unschedule!(s.chat, { id, ...(s.participant ? { participant: s.participant } : {}) }, s.revealKeyId);
+    this._interactions.dropScheduled(id);
+  }
+
+  // ---- acting on a message --------------------------------------------------
+
+  /** Reacts to a message; an empty emoji takes the reaction back. */
+  async react(msg: Pick<WaMessage, 'key'>, emoji: string): Promise<void> { await this._about(msg, 'react', (key) => ({ react: { text: emoji, key } })); }
+
+  /** Changes the text of a message this account sent. WhatsApp allows it for 15 minutes. */
+  async edit(msg: Pick<WaMessage, 'key'>, text: string): Promise<void> {
+    if (!msg?.key?.fromMe) throw new TypeError('edit: only messages of this account can be edited');
+    if (!text) throw new TypeError('edit: write the new text');
+    await this._about(msg, 'edit', (key) => ({ text, edit: key }));
+  }
+
+  /** Deletes a message for everybody: one of this account, or anybody's in a group it administers. */
+  async delete(msg: Pick<WaMessage, 'key'>): Promise<void> {
+    if (!msg?.key?.fromMe && !msg?.key?.remoteJid?.endsWith('@g.us')) throw new TypeError('delete: in a private chat only messages of this account can be deleted for everybody');
+    await this._about(msg, 'delete', (key) => ({ delete: key }));
+  }
+
+  /** Pins a message for everybody in the chat, for 1, 7 or 30 days. */
+  async pin(msg: Pick<WaMessage, 'key'>, { days = 7 }: { days?: 1 | 7 | 30 } = {}): Promise<void> {
+    if (![1, 7, 30].includes(days)) throw new TypeError('pin: days is 1, 7 or 30');
+    await this._about(msg, 'pin', (key) => ({ pin: key, type: 1, time: days * 86400 }));
+  }
+
+  async unpin(msg: Pick<WaMessage, 'key'>): Promise<void> { await this._about(msg, 'unpin', (key) => ({ pin: key, type: 2 })); }
+
+  /** Acts on a message that is already in the chat: SendGuard has nothing to say. */
+  private async _about(msg: Pick<WaMessage, 'key'>, method: string, content: (key: MessageKey) => Record<string, any>): Promise<void> {
+    const { remoteJid, id, fromMe, participant } = msg?.key ?? {};
+    if (!remoteJid || !id) throw new TypeError(`${method}: pass a message, from the message event or returned by send()`);
+    if (remoteJid === STATUS_JID) throw new TypeError(`${method}: not available for statuses`);
+    if (!this._conn || this.state !== 'open') throw lineError('LINE_OFFLINE', 'The line is not connected');
+    this._noteSent(await this._conn.send(remoteJid, content({ remoteJid, id, fromMe: !!fromMe, ...(participant ? { participant } : {}) })));
+  }
+
+  // ---- usernames ------------------------------------------------------------
+
+  /**
+   * The JID behind a username, or null if nobody has it. `send('@ana', …)`
+   * does this for you. Fails with `USERNAME_KEY` if the account asks for a key
+   * and `key` is missing or wrong.
+   */
+  async findUser(username: string, { key }: { key?: string } = {}): Promise<{ id: string; username: string } | null> {
+    const name = String(username ?? '').replace(/^@/, '').toLowerCase();
+    if (!/^[a-z0-9_.]{3,35}$/.test(name)) throw new TypeError(`findUser: "${username}" is not a username`);
+    const known = this._usernames.get(name);
+    if (known && Date.now() - known.at < 60 * 60 * 1000) return { id: known.id, username: name };
+    const found = await this._openConn('findUsername').findUsername!(name, key);
+    if (!found) return null;
+    if ('keyRequired' in found) throw lineError('USERNAME_KEY', `@${name} asks for a key: findUser('@${name}', { key })`);
+    if (this._usernames.size >= 1000) this._usernames.delete(this._usernames.keys().next().value as string);
+    this._usernames.set(name, { id: found.id, at: Date.now() });
+    return { id: found.id, username: name };
+  }
+
+  private async _byUsername(username: string): Promise<string> {
+    const user = await this.findUser(username);
+    if (!user) throw lineError('USERNAME_NOT_FOUND', `Nobody has the username ${username}`);
+    return user.id;
   }
 
   // ---- statuses ---------------------------------------------------------
@@ -842,6 +1175,43 @@ export class Line extends EventEmitter<LineEvents> {
   async groupInviteLink(id: string): Promise<string> {
     return `https://chat.whatsapp.com/${await this._openConn('groupInviteCode').groupInviteCode!(id)}`;
   }
+
+  /** The groups this account is in. */
+  groups(): Promise<GroupInfo[]> { return this._withGroup('groups', (c) => c.groups!()); }
+  groupInfo(id: string): Promise<GroupInfo> { return this._withGroup('groupInfo', (c) => c.groupInfo!(id)); }
+  renameGroup(id: string, subject: string): Promise<void> { return this._withGroup('renameGroup', (c) => c.renameGroup!(id, subject)); }
+  describeGroup(id: string, description: string): Promise<void> { return this._withGroup('setGroupDescription', (c) => c.setGroupDescription!(id, description)); }
+  leaveGroup(id: string): Promise<void> { return this._withGroup('leaveGroup', (c) => c.leaveGroup!(id)); }
+
+  /** Joins with an invite link or code. Undefined: an admin has to approve it first. */
+  joinGroup(link: string): Promise<string | undefined> {
+    const code = String(link ?? '').trim().replace(/^(https?:\/\/)?chat\.whatsapp\.com\/(invite\/)?/i, '').split(/[?#/]/)[0]!;
+    if (!/^[\w-]{10,}$/.test(code)) throw new TypeError(`joinGroup: "${link}" is not an invite link`);
+    return this._withGroup('joinGroup', (c) => c.joinGroup!(code));
+  }
+
+  /** Adds people to a group this account administers. Look at `notAdded`. */
+  async addToGroup(id: string, people: string[], { wait = false }: { wait?: number | boolean } = {}): Promise<AddedMembers> {
+    const jids = this._people(people, 'addToGroup');
+    if (!jids.length) throw new TypeError('addToGroup: add at least one person');
+    return this._act('member', 'updateGroupMembers', wait, async (conn) => {
+      const results = await conn.updateGroupMembers!(id, jids, 'add');
+      return { added: results.filter((r) => r.code === '200').map((r) => r.id), notAdded: results.filter((r) => r.code !== '200') };
+    }, jids.length);
+  }
+
+  removeFromGroup(id: string, people: string[]): Promise<void> { return this._changeMembers(id, people, 'remove', 'removeFromGroup'); }
+  makeAdmin(id: string, people: string[]): Promise<void> { return this._changeMembers(id, people, 'promote', 'makeAdmin'); }
+  removeAdmin(id: string, people: string[]): Promise<void> { return this._changeMembers(id, people, 'demote', 'removeAdmin'); }
+
+  private async _changeMembers(id: string, people: string[], action: 'remove' | 'promote' | 'demote', method: string): Promise<void> {
+    const jids = this._people(people, method);
+    if (!jids.length) throw new TypeError(`${method}: say who`);
+    const failed = (await this._openConn('updateGroupMembers').updateGroupMembers!(id, jids, action)).filter((r) => r.code !== '200');
+    if (failed.length) throw Object.assign(lineError('GROUP_CHANGE_FAILED', `${method}: WhatsApp refused ${failed.map((f) => `${f.id} (${f.code})`).join(', ')}`), { failed });
+  }
+
+  private async _withGroup<T>(method: OptionalMethod, fn: (conn: Connection) => Promise<T>): Promise<T> { return fn(this._openConn(method)); }
 
   /** Phones or JIDs to unique user JIDs, without this account. */
   private _people(list: string[], method: string): string[] {
@@ -988,6 +1358,7 @@ export class Line extends EventEmitter<LineEvents> {
 
   /** One conversation: `send()` returns a handle with `waitForAck()`; `waitForMessage()`, `ask()`. */
   chat(chat: string): Chat {
+    if (chat.startsWith('@')) throw new TypeError(`chat: look the username up first: line.chat((await line.findUser('${chat}')).id)`);
     return new Chat(this, toJid(chat));
   }
 
@@ -1048,7 +1419,7 @@ export class Line extends EventEmitter<LineEvents> {
     const conn = this._conn;
     this._conn = null;
     if (conn) conn.end();
-    await this._guardStore?.flush();
+    await Promise.all([this._guardStore?.flush(), this._interactionsFile.flush()]);
   }
 
   /** Unlinks the device and deletes the session. */
@@ -1059,7 +1430,8 @@ export class Line extends EventEmitter<LineEvents> {
     this._gen++;
     this._teardown();
     this._conn = null;
-    await this._guardStore?.discard();
+    await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard()]);
+    this._interactions.restore({ v: 1 });
     if (this._auth) await this._auth.clear().catch(() => {});
     this._meta = {};
     this._setState('logged_out');

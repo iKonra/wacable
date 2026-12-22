@@ -1,3 +1,4 @@
+import { MESSAGE_UNSCHEDULE, scheduledMetaNode, sealScheduledMessage } from '../Utils/scheduled-messages.js';
 import { Cache as NodeCache } from '../../util/cache.js';
 import { WacableError as Boom } from '../../util/errors.js';
 import { proto } from '../WAProto/index.js';
@@ -425,7 +426,15 @@ export const makeMessagesSocket = (config) => {
         }
         return { nodes, shouldIncludeDeviceIdentity };
     };
-    const relayMessage = async (jid, message, { messageId: msgId, participant, additionalAttributes, additionalNodes, useUserDevicesCache, useCachedGroupMetadata, statusJidList }) => {
+    /** Cancels a message scheduled with `scheduledTimestamp`, before it is posted. */
+    const unscheduleMessage = async (jid, key, revealKeyId) => {
+        await relayMessage(jid, { protocolMessage: { key: { ...key, remoteJid: jid, fromMe: true }, type: MESSAGE_UNSCHEDULE } }, {
+            messageId: generateMessageIDV2(sock.user?.id),
+            additionalAttributes: { edit: '7' },
+            additionalNodes: [scheduledMetaNode(revealKeyId)]
+        });
+    };
+    const relayMessage = async (jid, message, { encMediaType, messageId: msgId, participant, additionalAttributes, additionalNodes, useUserDevicesCache, useCachedGroupMetadata, statusJidList }) => {
         const meId = assertMeId(authState.creds);
         const meLid = authState.creds.me?.lid;
         const isRetryResend = Boolean(participant?.jid);
@@ -466,7 +475,7 @@ export const makeMessagesSocket = (config) => {
             });
         }
         await authState.keys.transaction(async () => {
-            const mediaType = getMediaType(message);
+            const mediaType = encMediaType ?? getMediaType(message);
             if (mediaType) {
                 extraAttrs['mediatype'] = mediaType;
             }
@@ -995,6 +1004,7 @@ export const makeMessagesSocket = (config) => {
         issuePrivacyTokens,
         assertSessions,
         relayMessage,
+        unscheduleMessage,
         sendReceipt,
         sendReceipts,
         readMessages,
@@ -1125,13 +1135,28 @@ export const makeMessagesSocket = (config) => {
                         }
                     });
                 }
+                let scheduled;
+                let encMediaType;
+                if (options.scheduledTimestamp) {
+                    // the stanza keeps the type of the message inside
+                    const original = fullMsg.message;
+                    scheduled = sealScheduledMessage(original);
+                    additionalAttributes.type = getMessageType(original);
+                    encMediaType = getMediaType(normalizeMessageContent(original));
+                    additionalNodes.push(scheduledMetaNode(scheduled.revealKeyId, { at: options.scheduledTimestamp, revealKey: scheduled.revealKey }));
+                    fullMsg.message = scheduled.wrapped;
+                }
                 await relayMessage(jid, fullMsg.message, {
+                    encMediaType,
                     messageId: fullMsg.key.id,
                     useCachedGroupMetadata: options.useCachedGroupMetadata,
                     additionalAttributes,
                     statusJidList: options.statusJidList,
                     additionalNodes
                 });
+                if (scheduled) {
+                    return Object.assign(fullMsg, { revealKeyId: scheduled.revealKeyId });
+                }
                 if (config.emitOwnEvents) {
                     process.nextTick(async () => {
                         await messageMutex.mutex(() => upsertMessage(fullMsg, 'append'));

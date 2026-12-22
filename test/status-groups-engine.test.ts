@@ -2,8 +2,10 @@
  * Statuses and groups through the real engine, with a stubbed server: what
  * goes on the wire, and whether another account's engine can read it.
  */
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { expect, test, vi } from 'vitest';
+import vectors from './fixtures/sealed-baileys-7.3.0.json';
 
 const state = vi.hoisted(() => ({ sock: null as any }));
 vi.mock('../src/engine/Socket/socket.js', () => ({ makeSocket: () => state.sock }));
@@ -21,7 +23,9 @@ const { decryptMessageNode } = await import('../src/engine/Utils/decode-wa-messa
 // @ts-ignore engine JS module
 const { processHistoryMessage } = await import('../src/engine/Utils/history.js');
 const { proto, DEFAULT_CONNECTION_CONFIG } = await import('../src/engine/index.js');
-const { toCreatedGroup } = await import('../src/transport/native');
+const { openAnswer, toCreatedGroup } = await import('../src/transport/native');
+// @ts-ignore engine JS module
+const { openScheduledMessage } = await import('../src/engine/Utils/scheduled-messages.js');
 const { toStatus, toStatusDeleted } = await import('../src/line/statuses');
 
 const logger: any = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, child() { return logger; } };
@@ -71,6 +75,7 @@ function server(me: ReturnType<typeof account>, others: ReturnType<typeof accoun
     user: me.creds.me,
     serverProps: {},
     registerSocketEndHandler: () => {},
+    generateMessageTag: () => 'tag',
     sendNode: async (n: any) => { sent.push(n); },
     executeUSyncQuery: async (q: any) => ({
       list: q.users.map((u: any) => byUser.get(u.id.split('@')[0])).filter(Boolean)
@@ -102,6 +107,12 @@ async function read(node: any, by: ReturnType<typeof account>): Promise<any> {
   const { fullMessage, decrypt } = decryptMessageNode(node, by.creds.me.id, by.creds.me.lid, by.repo, logger);
   await decrypt();
   return fullMessage;
+}
+
+/** What the server delivers to one person in a private chat. */
+function deliverPrivate(stanza: any, from: ReturnType<typeof account>, to: ReturnType<typeof account>) {
+  const mine = stanza.content.find((n: any) => n.tag === 'participants').content.find((n: any) => n.attrs.jid.split('@')[0] === to.phone || n.attrs.jid.split('@')[0] === to.lid);
+  return { tag: 'message', attrs: { from: from.pn, sender_lid: `${from.lid}@lid`, id: stanza.attrs.id, t: '1766400000', type: stanza.attrs.type, notify: 'Bot' }, content: mine.content };
 }
 
 test('a status posted by one engine is read by another, and so is its deletion', async () => {
@@ -177,4 +188,85 @@ test('the statuses in the history sync are kept', () => {
   const { messages } = processHistoryMessage(H.decode(bytes), logger);
   expect(messages).toHaveLength(1);
   expect(toStatus(messages[0] as any)).toMatchObject({ id: 'A', from: '100@lid', text: 'hi', postedAt: 1766400000_000 });
+});
+
+test('a scheduled message: what the server gets, and the recipient opens it only with the key', async () => {
+  const bot = account('5491100000009', '900', 5);
+  const ana = account('5491100000001', '100');
+  const { sock, sent } = server(bot, [ana]);
+  const at = 1800000000;
+  const msg = await sock.sendMessage(ana.pn, { text: 'happy birthday' }, { scheduledTimestamp: at });
+  const stanza = sent.at(-1);
+  expect(stanza.attrs.type).toBe('text');
+  const meta = stanza.content.find((n: any) => n.tag === 'meta');
+  expect(meta.attrs).toEqual({ type: 'scheduled_message', st: String(at) });
+  const [key] = meta.content;
+  expect(key.attrs.rkid).toBe(msg.revealKeyId);
+  expect(key.content).toHaveLength(32);
+
+  const got = await read(deliverPrivate(stanza, bot, ana), ana);
+  const sealed = got.message.conditionalRevealMessage;
+  expect(JSON.stringify(got.message)).not.toContain('happy');
+  expect(sealed.revealKeyId).toBe(msg.revealKeyId);
+  expect(() => openScheduledMessage(sealed, Buffer.alloc(32))).toThrow();
+  const inner: any = openScheduledMessage(sealed, key.content, got.message.messageContextInfo.messageSecret);
+  expect(inner.extendedTextMessage.text).toBe('happy birthday');
+  expect(Buffer.from(inner.messageContextInfo.messageSecret)).toEqual(Buffer.from(got.message.messageContextInfo.messageSecret));
+
+  await sock.unscheduleMessage(ana.pn, { id: msg.key.id }, msg.revealKeyId);
+  const cancel = sent.at(-1);
+  expect(cancel.attrs.edit).toBe('7');
+  expect(cancel.content.find((n: any) => n.tag === 'meta')).toEqual({ tag: 'meta', attrs: { type: 'scheduled_message' }, content: [{ tag: 'key', attrs: { rkid: msg.revealKeyId } }] });
+  expect((await read(deliverPrivate(cancel, bot, ana), ana)).message.protocolMessage).toMatchObject({ type: 32, key: { id: msg.key.id } });
+
+  await expect(sock.sendMessage(ana.pn, { poll: { name: 'x', values: ['a', 'b'] } }, { scheduledTimestamp: at })).rejects.toThrow(/can be scheduled/);
+});
+
+test('polls and events go out complete, and answers from another library open whatever JID it used', async () => {
+  const bot = account('5491100000009', '900', 5);
+  const ana = account('5491100000001', '100');
+  const { sock, sent } = server(bot, [ana]);
+  await sock.sendMessage(ana.pn, { poll: { name: 'Lunch?', values: ['Pizza', 'Sushi'], selectableCount: 1 } });
+  expect(sent.at(-1).attrs.type).toBe('poll');
+  const poll = (await read(deliverPrivate(sent.at(-1), bot, ana), ana)).message;
+  expect(poll.messageContextInfo.messageSecret).toHaveLength(32);
+  expect(poll.pollCreationMessageV3).toMatchObject({ name: 'Lunch?', selectableOptionsCount: 1 });
+
+  await sock.sendMessage(ana.pn, { event: { name: 'Party', startDate: new Date(1766400000_500), endDate: new Date(1766403600_500), location: { name: 'Home' }, extraGuestsAllowed: true, reminderOffsetSec: 3600 } });
+  const event = (await read(deliverPrivate(sent.at(-1), bot, ana), ana)).message.eventMessage;
+  expect(event).toMatchObject({ name: 'Party', location: { name: 'Home' }, hasReminder: true, extraGuestsAllowed: true });
+  expect([event.startTime, event.endTime, event.reminderOffsetSec].map(Number)).toEqual([1766400000, 1766403600, 3600]);
+
+  const original = { id: vectors.id, secret: Buffer.from(vectors.secret, 'hex'), author: null };
+  const engine = { authState: { creds: bot.creds }, signalRepository: { lidMapping: { getPNForLID: async (j: string) => (j === '100@lid' ? ana.pn : null), getLIDForPN: async (j: string) => (j === ana.pn ? '100@lid' : null) } } };
+  const from = (remoteJid: string) => ({ remoteJid, fromMe: false, id: 'ANSWER' });
+  const sealed = (v: { encPayload: string }) => ({ encPayload: Buffer.from(v.encPayload, 'hex'), encIv: Buffer.from(vectors.iv, 'hex') });
+  const sushi = createHash('sha256').update('Sushi').digest('hex');
+  for (const v of [vectors.voteLid, vectors.votePn, vectors.voteMixed]) {
+    for (const jid of ['100@lid', ana.pn]) {
+      expect(await openAnswer(engine, { key: from(jid), message: { pollUpdateMessage: { vote: sealed(v) } } }, original)).toEqual({ options: [sushi] });
+    }
+  }
+  expect(await openAnswer(engine, { key: from('100@lid'), message: { encEventResponseMessage: sealed(vectors.event) } }, original)).toEqual({ response: 'maybe', at: 1766400000123 });
+  const edit = { key: from('100@lid'), message: { secretEncryptedMessage: sealed(vectors.edit) } };
+  expect(await openAnswer(engine, edit, { ...original, author: from('100@lid') })).toMatchObject({ edited: { conversation: 'fixed' } });
+  // somebody else cannot edit it, and a damaged vote is null, not an exception
+  expect(await openAnswer(engine, edit, original)).toBeNull();
+  const broken = sealed(vectors.voteLid);
+  broken.encPayload[0]! ^= 1;
+  expect(await openAnswer(engine, { key: from('100@lid'), message: { pollUpdateMessage: { vote: broken } } }, original)).toBeNull();
+});
+
+test('username lookup: found, needs a key, nobody', async () => {
+  const { sock, queries, answers } = server(account('5491100000009', '900', 5), []);
+  const user = (attrs: any, contact: any) => ({ tag: 'iq', attrs: {}, content: [{ tag: 'usync', attrs: {}, content: [{ tag: 'list', attrs: {}, content: [{ tag: 'user', attrs, content: [{ tag: 'contact', attrs: contact }] }] }] }] });
+  answers.usync = user({ jid: '100@lid' }, { type: 'in' });
+  expect(await sock.resolveUsername('ana', '1234')).toEqual({ lid: '100@lid' });
+  const [query, list] = queries.at(-1).content[0].content;
+  expect(query.content).toEqual([{ tag: 'contact', attrs: { addressing_mode: 'lid' } }]);
+  expect(list.content[0].content).toEqual([{ tag: 'contact', attrs: { username: 'ana', pin: '1234' } }]);
+  answers.usync = user({}, { type: 'in' });
+  expect(await sock.resolveUsername('ana')).toEqual({ keyRequired: true });
+  answers.usync = user({}, { type: 'out' });
+  expect(await sock.resolveUsername('nobody')).toBeNull();
 });

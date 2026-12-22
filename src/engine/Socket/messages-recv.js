@@ -120,6 +120,13 @@ export const makeMessagesRecvSocket = (config) => {
                 case 'MessageCappingInfoNotification':
                     handleMessageCappingNotification(data);
                     break;
+                // the key of a scheduled message, or the outcome of one of ours
+                case 'NotificationScheduledMessageReveal':
+                    ev.emit('scheduled-message.reveal', data.xwa2_notify_scheduled_message_reveal || {});
+                    break;
+                case 'NotificationScheduledMessagePost':
+                    ev.emit('scheduled-message.post', data.xwa2_notify_scheduled_message_post || {});
+                    break;
                 // newsletter ops still use the legacy <mex> child structure
                 case 'NotificationNewsletterUpdate':
                 case 'NotificationLinkedProfilesUpdates':

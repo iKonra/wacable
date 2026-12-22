@@ -21,7 +21,9 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CallEvent, Connection, ConnStatus, CreatedGroup, MessageKey, Transport, WaMessage } from '../transport/transport';
+import { randomBytes } from 'node:crypto';
+import type { CallEvent, Connection, ConnStatus, CreatedGroup, GroupInfo, GroupMembersUpdate, MessageKey, OpenedAnswer, Transport, WaMessage } from '../transport/transport';
+import { optionHash, type EventAnswer } from '../line/interactions';
 import { STATUS_JID } from '../line/statuses';
 import { matches, textOf, waitFor, TimeoutError, type MessageMatcher, type WaitOptions } from '../line/automation';
 
@@ -47,6 +49,8 @@ export interface ReceivedMessage extends WaMessage {
   content: Record<string, any>;
   /** the message it quotes, when sent with `line.reply()` */
   quoted?: WaMessage;
+  /** the bot deleted it for everybody */
+  deleted?: boolean;
 }
 
 interface FakeConnection extends Connection {
@@ -68,6 +72,12 @@ function toMessage(content: Record<string, any>): Record<string, any> {
   }
   if (content.text != null) return { conversation: String(content.text) };
   if (content.react) return { reactionMessage: content.react };
+  const secret = { messageContextInfo: { messageSecret: randomBytes(32) } };
+  if (content.poll) {
+    const { name, values, selectableCount = 0 } = content.poll;
+    return { pollCreationMessage: { name, options: values.map((optionName: string) => ({ optionName })), selectableOptionsCount: selectableCount }, ...secret };
+  }
+  if (content.event) return { eventMessage: { name: content.event.name, startTime: Math.floor(content.event.startDate.getTime() / 1000) }, ...secret };
   return content;
 }
 
@@ -81,7 +91,7 @@ export class FakeUser {
   private readonly chats = new Set<string>();
   private cursor = 0;
 
-  constructor(private readonly wa: FakeWhatsApp, readonly phone: string, readonly name?: string, readonly addable = true) {
+  constructor(private readonly wa: FakeWhatsApp, readonly phone: string, readonly name?: string, readonly addable = true, readonly username?: string, readonly usernameKey?: string) {
     this.jid = phone + USER_SUFFIX;
     this.chats.add(this.jid);
   }
@@ -91,6 +101,42 @@ export class FakeUser {
 
   /** @internal */
   joins(chat: string): void { this.chats.add(chat); }
+
+  /** @internal */
+  leaves(chat: string): void { this.chats.delete(chat); }
+
+  /** Votes in a poll of the bot (or changes the vote). No options: takes it back. */
+  async vote(poll: WaMessage, ...options: string[]): Promise<void> {
+    const known = (poll.message?.pollCreationMessage?.options ?? []).map((o: any) => o.optionName);
+    const wrong = options.find((o) => !known.includes(o));
+    if (wrong !== undefined) throw new Error(`vote: "${wrong}" is not in the poll (${known.join(', ')})`);
+    await this.about(poll, { pollUpdateMessage: { pollCreationMessageKey: poll.key, senderTimestampMs: this.wa.now(), vote: { fake: { options: options.map(optionHash) } } } });
+  }
+
+  /** Answers an event of the bot. */
+  async answerEvent(event: WaMessage, response: EventAnswer): Promise<void> {
+    await this.about(event, { encEventResponseMessage: { eventCreationMessageKey: event.key, fake: { response, at: this.wa.now() } } });
+  }
+
+  /** Reacts to a message; an empty emoji takes the reaction back. */
+  async react(msg: WaMessage, emoji: string): Promise<void> { await this.about(msg, { reactionMessage: { key: msg.key, text: emoji } }); }
+
+  /** Edits a message this user sent. */
+  async edit(msg: WaMessage, text: string): Promise<void> {
+    await this.about(msg, { protocolMessage: { type: 14, key: msg.key, editedMessage: { conversation: text } } });
+  }
+
+  /** Deletes for everybody a message this user sent. */
+  async delete(msg: WaMessage): Promise<void> { await this.about(msg, { protocolMessage: { type: 0, key: msg.key } }); }
+
+  /** Joins a group of the bot with its link. */
+  async joinGroup(id: string): Promise<void> { await this.wa.changeMembers(id, [this.jid], 'add', this.jid); }
+  async leaveGroup(id: string): Promise<void> { await this.wa.changeMembers(id, [this.jid], 'remove', this.jid); }
+
+  private about(msg: WaMessage, content: Record<string, any>): Promise<WaMessage> {
+    const inGroup = !!msg.key.remoteJid?.endsWith('@g.us');
+    return this.deliver(inGroup ? msg.key.remoteJid! : this.jid, content, { timeout: DEFAULT_TIMEOUT, inGroup, line: this.wa.lineOf(msg) });
+  }
 
   /**
    * Sends a message to the bot. If the line is down it is delivered once it is
@@ -204,6 +250,10 @@ export class FakeWhatsApp {
   private readonly paired = new Set<string>();
   private readonly blocked = new Set<string>();
   private rejections: string[] = [];
+  private readonly groups = new Map<string, GroupInfo>();
+  private lastTime = 0;
+  /** what the bot scheduled and is still waiting: `postScheduled()` delivers it */
+  readonly scheduled: ReceivedMessage[] = [];
   private seq = 0;
   private dir: string | null = null;
   private readonly me: string;
@@ -228,11 +278,12 @@ export class FakeWhatsApp {
   /**
    * Someone who can write to the bot. The same phone gives the same user.
    * @param opts.addable false: their privacy settings keep the bot from adding them to groups
+   * @param opts.username so the bot can write to `@username`; with `usernameKey`, only if it knows the key
    */
-  user(phone: string, { name, addable }: { name?: string; addable?: boolean } = {}): FakeUser {
+  user(phone: string, { name, addable, username, usernameKey }: { name?: string; addable?: boolean; username?: string; usernameKey?: string } = {}): FakeUser {
     const id = digits(phone);
     let user = this.users.get(id);
-    if (!user) this.users.set(id, (user = new FakeUser(this, id, name, addable)));
+    if (!user) this.users.set(id, (user = new FakeUser(this, id, name, addable, username, usernameKey)));
     return user;
   }
 
@@ -257,6 +308,15 @@ export class FakeWhatsApp {
   /** The server rejects the next message of the bot with this error code (e.g. '463'). */
   rejectNext(code = '463'): void { this.rejections.push(code); }
 
+  /** The time of everything the bot scheduled comes: it is delivered. */
+  postScheduled(): void {
+    for (const msg of this.scheduled.splice(0)) {
+      const conn = this.conns.get(this.origin.get(msg) ?? '');
+      this.arrive(msg);
+      conn?.emit('scheduledPost', { keyId: msg.revealKeyId, ok: true, status: 'SUCCESS' });
+    }
+  }
+
   /** An incoming call offer (the `call` event). */
   async call(from: FakeUser, { video = false, line }: { video?: boolean; line?: string } = {}): Promise<void> {
     const conn = await this.waitForOpen(line);
@@ -275,6 +335,38 @@ export class FakeWhatsApp {
 
   /** @internal */
   nextId(prefix: string): string { return `${prefix}${++this.seq}`; }
+
+  /** @internal strictly increasing, so two votes in the same ms keep their order */
+  now(): number { return (this.lastTime = Math.max(Date.now(), this.lastTime + 1)); }
+
+  /** @internal */
+  lineOf(msg: WaMessage): string | undefined { return this.origin.get(msg as ReceivedMessage); }
+
+  /** @internal */
+  async changeMembers(id: string, jids: string[], action: GroupMembersUpdate['action'], by: string): Promise<Array<{ id: string; code: string }>> {
+    const group = this.groups.get(id);
+    if (!group) throw new Error(`There is no group ${id}: create it with line.createGroup()`);
+    const done: GroupMembersUpdate['members'] = [];
+    const codes = jids.map((jid) => {
+      const user = this.user(jid.split('@')[0]!);
+      const member = group.members.find((m) => m.id === jid);
+      if (action === 'add') {
+        if (member) return { id: jid, code: '409' };
+        if (by !== jid && !user.addable) return { id: jid, code: '403' };
+        const added = { id: jid, phone: user.phone, admin: false };
+        group.members.push(added);
+        user.joins(id);
+        done.push(added);
+        return { id: jid, code: '200' };
+      }
+      if (!member) return { id: jid, code: '404' };
+      if (action === 'remove') { group.members.splice(group.members.indexOf(member), 1); user.leaves(id); } else member.admin = action === 'promote';
+      done.push({ ...member });
+      return { id: jid, code: '200' };
+    });
+    if (done.length) for (const conn of this.conns.values()) if (conn.status() === 'open') conn.emit('groupMembers', { group: id, action, members: done, by } satisfies GroupMembersUpdate);
+    return codes;
+  }
 
   /** @internal */
   isOpen(line?: string): boolean { return !!this.pick(line, (c) => c.status() === 'open'); }
@@ -344,6 +436,22 @@ export class FakeWhatsApp {
       },
       createGroup: async (subject: string, members: string[]) => this.createGroup(subject, members),
       setGroupDescription: async () => {},
+      groups: async () => [...this.groups.values()],
+      groupInfo: async (id: string) => this.group(id),
+      updateGroupMembers: (id: string, jids: string[], action: GroupMembersUpdate['action']) => this.changeMembers(id, jids, action, this.me + USER_SUFFIX),
+      renameGroup: async (id: string, subject: string) => { this.group(id).subject = subject; },
+      leaveGroup: async (id: string) => { this.groups.delete(this.group(id).id); },
+      joinGroup: async (code: string) => `${code.replace(/^FAKE/, '')}@g.us`,
+      unschedule: async (_jid: string, key: MessageKey) => {
+        const i = this.scheduled.findIndex((m) => m.key.id === key.id);
+        if (i >= 0) this.scheduled.splice(i, 1);
+      },
+      openAnswer: async (msg: WaMessage): Promise<OpenedAnswer | null> => msg.message?.pollUpdateMessage?.vote?.fake ?? msg.message?.encEventResponseMessage?.fake ?? null,
+      findUsername: async (username: string, key?: string) => {
+        const user = [...this.users.values()].find((u) => u.username?.replace(/^@/, '').toLowerCase() === username);
+        if (!user) return null;
+        return user.usernameKey && user.usernameKey !== key ? { keyRequired: true as const } : { id: user.jid };
+      },
       groupInviteCode: async (id: string) => `FAKE${id.split('@')[0]}`,
       downloadMedia: async (msg: WaMessage) => {
         const file = this.files.get(msg.key.id ?? '');
@@ -373,6 +481,12 @@ export class FakeWhatsApp {
     return conn;
   }
 
+  private group(id: string): GroupInfo {
+    const group = this.groups.get(id);
+    if (!group) throw new Error(`There is no group ${id}`);
+    return group;
+  }
+
   private createGroup(subject: string, members: string[]): CreatedGroup {
     const id = `${this.nextId('1203630')}@g.us`;
     const group: CreatedGroup = { id, subject, members: [{ id: this.me + USER_SUFFIX, phone: this.me, admin: true }], notAdded: [] };
@@ -382,6 +496,7 @@ export class FakeWhatsApp {
       user.joins(id);
       group.members.push({ id: jid, phone: user.phone, admin: false });
     }
+    this.groups.set(id, { id, subject, members: [...group.members] });
     return group;
   }
 
@@ -406,25 +521,34 @@ export class FakeWhatsApp {
       message: toMessage(content),
       messageTimestamp: Math.floor(Date.now() / 1000),
       content,
-      ...(opts?.quoted ? { quoted: opts.quoted } : {})
+      ...(opts?.quoted ? { quoted: opts.quoted } : {}),
+      ...(opts?.scheduledTimestamp ? { revealKeyId: this.nextId('KEY') } : {})
     };
     const error = this.rejections.shift();
     setImmediate(() => {
       conn.emit('ack', { id: msg.key.id, ...(error ? { error } : {}) });
       if (error) return;
       this.origin.set(msg, conn.lineId);
-      this.sent.push(msg);
-      if (!jid.endsWith('@g.us')) this.user(jid.split('@')[0]!);
-      for (const user of this.users.values()) {
-        if (!user.receives(jid)) continue;
-        user.inbox.push(msg);
-        const level = this.opts.receipts ?? 'delivered';
-        if (level !== 'none') this.receipt(msg, 'delivered', user.jid);
-        if (level === 'read') this.receipt(msg, 'read', user.jid);
-      }
-      this.events.emit('sent');
+      if (opts?.scheduledTimestamp) this.scheduled.push(msg);
+      else this.arrive(msg);
     });
     return msg;
+  }
+
+  private arrive(msg: ReceivedMessage): void {
+    const jid = msg.key.remoteJid!;
+    this.sent.push(msg);
+    const deleted = msg.content.delete && this.sent.find((m) => m.key.id === msg.content.delete.id);
+    if (deleted) deleted.deleted = true;
+    if (!jid.endsWith('@g.us')) this.user(jid.split('@')[0]!);
+    for (const user of this.users.values()) {
+      if (!user.receives(jid)) continue;
+      user.inbox.push(msg);
+      const level = this.opts.receipts ?? 'delivered';
+      if (level !== 'none') this.receipt(msg, 'delivered', user.jid);
+      if (level === 'read') this.receipt(msg, 'read', user.jid);
+    }
+    this.events.emit('sent');
   }
 }
 

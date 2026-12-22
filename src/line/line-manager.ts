@@ -27,7 +27,7 @@ import type { Transport } from '../transport/transport';
 import { errorMessage, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
 
-const FORWARDED = ['state', 'qr', 'open', 'close', 'message', 'messages', 'statusPosted', 'statusDeleted', 'rejected', 'held', 'logged_out', 'banned', 'warn', 'ack', 'receipt', 'call', 'blocklist', 'restricted', 'incomingCall'] as const;
+const FORWARDED = ['state', 'qr', 'open', 'close', 'message', 'messages', 'reaction', 'messageEdited', 'messageDeleted', 'pollVote', 'eventAnswer', 'groupMembers', 'statusPosted', 'statusDeleted', 'rejected', 'held', 'logged_out', 'banned', 'warn', 'ack', 'receipt', 'call', 'blocklist', 'restricted', 'incomingCall'] as const;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Line events, with the line prepended. */
