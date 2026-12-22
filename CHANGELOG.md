@@ -8,6 +8,17 @@
 - **New — test bots without a phone**: `@ikonra/wacable/testing` is a fake
   WhatsApp that drives real lines: users who write, wait for replies or expect
   silence, files, groups, receipts, drops, bans, rejections and pairing.
+- **New — statuses**: `line.postStatus()`, `deleteStatus()`, `statuses()` and
+  `viewStatus()`; `statusPosted` and `statusDeleted` events. The ones already
+  up when the device is linked are listed too.
+- **New — `line.createGroup()`** and `line.groupInviteLink()`. It says who
+  WhatsApp did not add and why, which the engine used to drop.
+- **New — SendGuard daily caps** for statuses (30) and new groups (5):
+  `DAILY_LIMIT`.
+- **Changed — contacts' statuses no longer arrive as `message`.** A bot that
+  answered every message also answered statuses, and the answer went to
+  `status@broadcast`. They are still in the raw `messages` event, and
+  `line.reply(status.message)` now writes to the author in private.
 - **New — `line.downloadMedia(msg)`**: the file of a message, decrypted. If
   WhatsApp no longer has it, the sender's phone is asked for it once.
 - **New — `line.reply(msg, content)`**, and `line.send()` takes a plain text.

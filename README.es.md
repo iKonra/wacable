@@ -89,6 +89,7 @@ lo único falso es la conexión con WhatsApp.
 | **Varios números** | Un proceso, un `LineManager`, una carpeta de sesión y un proxy opcional por línea. |
 | **Ver qué pasa** | `TraceBus` mide cuánto tardan los mensajes en ser aceptados, entregados y leídos, con salida para Prometheus. |
 | **Conversaciones como código** | `await line.chat(n).ask('¿Tu nombre?')`, `sent.waitForAck('read')`, con tiempos límite. |
+| **Estados y grupos** | Sube, ve y responde estados; crea grupos y avisa a quién no se pudo agregar. Probado de motor a motor, todavía no con teléfonos reales. |
 | **Llamadas de voz** | Hace y atiende llamadas 1:1 con audio crudo de entrada y salida. Experimental: funcionó con teléfonos reales, en un puñado de llamadas. |
 
 Todo está en la [guía](docs/GUIDE.md) (en inglés).

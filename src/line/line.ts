@@ -10,6 +10,8 @@
  *   'close'      ({ reason, info, retryInMs })
  *   'message'    (msg, { done(part?), replay })   incoming message (journaled if a journal is set)
  *   'messages'   (upsert)                          raw upsert from the transport
+ *   'statusPosted'  (StatusUpdate)                 a contact posted a status
+ *   'statusDeleted' ({ id, from })                 a contact deleted one
  *   'rejected'   ({ id, code })                    the server rejected an outgoing message
  *   'held'       ({ reason, until })               not reconnecting for a while
  *   'logged_out' ({ cause, verified })
@@ -35,12 +37,13 @@ import { identityForPhone } from '../identity/fingerprint';
 import { createProxyAgent, proxyLabel } from '../net/proxy-agent';
 import { MessageStore } from '../store/message-store';
 import { NaturalnessError, type NaturalnessChecker } from '../send/naturalness';
-import { SendBlockedError, type SendGuard, type SendCheckContext } from '../send/send-guard';
+import { SendBlockedError, type GuardedAction, type SendGuard, type SendCheckContext } from '../send/send-guard';
 import { GuardStore, GUARD_FILE } from '../send/guard-store';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
-import { assertTransport, toJid, type BlocklistUpdate, type CallEvent, type Connection, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type Transport, type WaMessage } from '../transport/transport';
+import { assertTransport, toJid, type BlocklistUpdate, type CallEvent, type Connection, type CreatedGroup, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type StatusStyle, type Transport, type WaMessage } from '../transport/transport';
 import { AckTracker, Chat, matches, waitFor, type MessageMatcher, type WaitOptions } from './automation';
+import { STATUS_JID, STATUS_TTL_MS, StatusStore, toStatus, toStatusDeleted, type StatusDeleted, type StatusUpdate } from './statuses';
 import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
 import { createNativeTransport } from '../transport/native';
@@ -131,6 +134,23 @@ export interface SendOptions {
   sendOptions?: Record<string, any>;
 }
 
+export interface PostStatusOptions extends StatusStyle {
+  /**
+   * Who can see it: phone numbers or JIDs. WhatsApp encrypts a status for each
+   * person, so the list is needed. Those who do not have this number among
+   * their contacts will not see it.
+   */
+  to: string[];
+  /** wait out SendGuard's temporary blocks, as in `send()` */
+  wait?: number | boolean;
+}
+
+export interface CreateGroupOptions {
+  description?: string;
+  /** wait out SendGuard's temporary blocks, as in `send()` */
+  wait?: number | boolean;
+}
+
 export interface MessageContext { replay: boolean; done: (part?: string) => void }
 
 export interface LineInfo {
@@ -152,6 +172,10 @@ export interface LineEvents {
   close: [info: { reason: CloseReason; info: CloseInfo; retryInMs: number | null }];
   message: [msg: WaMessage, ctx: MessageContext];
   messages: [upsert: MessagesUpsert];
+  /** a contact posted a status (they do not arrive as `message`) */
+  statusPosted: [status: StatusUpdate];
+  /** a contact deleted a status before it expired */
+  statusDeleted: [info: StatusDeleted];
   rejected: [info: { id: string; code: string }];
   held: [info: { reason: CloseReason; until: number }];
   logged_out: [info: { cause: LogoutCause; verified: boolean }];
@@ -172,6 +196,11 @@ export interface LineEvents {
 }
 
 type LineError = Error & { code?: string };
+type OptionalMethod = 'updateBlock' | 'fetchBlocklist' | 'rejectCall' | 'downloadMedia' | 'postStatus' | 'deleteStatus' | 'createGroup' | 'setGroupDescription' | 'groupInviteCode';
+
+/** WhatsApp's limit for a group name. */
+const MAX_SUBJECT = 100;
+const STATUS_CONTENT = ['text', 'image', 'video', 'audio'] as const;
 
 /**
  * Turns a rejected listener into a `HANDLER_FAILED` warning. With nobody
@@ -227,6 +256,9 @@ export class Line extends EventEmitter<LineEvents> {
   private _ownIds = new Set<string>();
   private _guardStore: GuardStore | null = null;
   private _restriction: RestrictionUpdate | null = null;
+  private _statuses = new StatusStore();
+  /** who can see each status this line posted: deleting it needs the same list */
+  private _audiences = new Map<string, { to: string[]; at: number }>();
 
   constructor({
     id, transport, authDir, phone = null, proxy = null, logger = noopLogger,
@@ -358,6 +390,12 @@ export class Line extends EventEmitter<LineEvents> {
     conn.on('open', live((info?: { me?: LineInfo['me'] }) => this._onOpen(conn, info)));
     conn.on('close', live((err: unknown) => { void this._onClose(conn, err, gen); }));
     conn.on('messages', live((up: MessagesUpsert) => this._onMessages(up)));
+    conn.on('statuses', live((messages: WaMessage[]) => {
+      for (const msg of messages) {
+        const status = msg?.key && !msg.key.fromMe ? toStatus(msg) : null;
+        if (status) this._statuses.add(status);
+      }
+    }));
     conn.on('ack', live(({ id, error }: { id: string; error?: string }) => {
       if (this._ack) this._ack.acked(id);
       if (id) this.acks.note(id, error ? null : 'server_ack', error);
@@ -522,6 +560,7 @@ export class Line extends EventEmitter<LineEvents> {
     const live = up && up.type === 'notify';
     for (const msg of (up && up.messages) || []) {
       if (!msg || !msg.key) continue;
+      if (msg.key.remoteJid === STATUS_JID) { this._onStatus(msg); continue; }
       this.messageStore.put(msg);
       const chat = msg.key.remoteJid || '';
       if (msg.key.fromMe) {
@@ -541,6 +580,18 @@ export class Line extends EventEmitter<LineEvents> {
     }
   }
 
+  /** Statuses are not messages to the bot: answering them as such would post to everybody. */
+  private _onStatus(msg: WaMessage): void {
+    if (msg.key.fromMe) { this.messageStore.put(msg); return; }
+    const deleted = toStatusDeleted(msg);
+    if (deleted) {
+      if (this._statuses.remove(deleted)) this.emit('statusDeleted', deleted);
+      return;
+    }
+    const status = toStatus(msg);
+    if (status && this._statuses.add(status)) this.emit('statusPosted', status);
+  }
+
   /** Re-emits unfinished journal entries of this line (no-op unless open). */
   replayJournal(): void {
     if (this.state === 'open') this._replayJournal();
@@ -553,7 +604,8 @@ export class Line extends EventEmitter<LineEvents> {
       // every replay counts, so a message that never finishes is not re-emitted forever
       if (!journal.noteTry(entry)) continue;
       const msg = journal.toMessage(entry);
-      if (!msg) { journal.discard(entry); continue; }
+      // statuses were journaled as messages up to 0.3.5
+      if (!msg || msg.key.remoteJid === STATUS_JID) { journal.discard(entry); continue; }
       this.emit('message', msg, { replay: true, done: (part) => journal.done(this.id, entry.key.id, part) });
     }
   }
@@ -564,11 +616,17 @@ export class Line extends EventEmitter<LineEvents> {
    * @param content a text, or transport message content, e.g. { text: 'hi' }
    */
   async send(chat: string, content: string | Record<string, any>, { wait = false, ...opts }: SendOptions = {}): Promise<WaMessage | undefined> {
+    if (chat === STATUS_JID && !opts.sendOptions?.statusJidList) throw new TypeError('send: use postStatus() to post a status, or reply() to answer one');
     const body = typeof content === 'string' ? { text: content } : content;
+    return this._waitingOut(wait, () => this._send(chat, body, opts));
+  }
+
+  /** Runs `fn` again when SendGuard says how long its block lasts, while `wait` allows it. */
+  private async _waitingOut<T>(wait: number | boolean, fn: () => Promise<T>): Promise<T> {
     const deadline = wait === true ? Infinity : Date.now() + (wait || 0);
     for (;;) {
       try {
-        return await this._send(chat, body, opts);
+        return await fn();
       } catch (err) {
         const retryInMs = err instanceof SendBlockedError ? err.retryInMs : undefined;
         if (!retryInMs || Date.now() + retryInMs > deadline) throw err;
@@ -577,9 +635,12 @@ export class Line extends EventEmitter<LineEvents> {
     }
   }
 
-  /** Answers a message, quoting it, in the chat it came from. */
+  /**
+   * Answers a message, quoting it, in the chat it came from. A status
+   * (`status.message`) is answered in its author's private chat.
+   */
   async reply(msg: WaMessage, content: string | Record<string, any>, opts: SendOptions = {}): Promise<WaMessage | undefined> {
-    const chat = msg?.key?.remoteJid;
+    const chat = msg?.key?.remoteJid === STATUS_JID ? msg.key.participant : msg?.key?.remoteJid;
     if (!chat) throw new TypeError('reply: the message has no key.remoteJid');
     return this.send(chat, content, { ...opts, sendOptions: { quoted: msg, ...opts.sendOptions } });
   }
@@ -613,19 +674,134 @@ export class Line extends EventEmitter<LineEvents> {
         await conn.presence(jid, 'paused').catch(() => {});
       }
       const msg = await conn.send(jid, content, sendOptions);
-      const id = msg && msg.key && msg.key.id;
-      if (id) {
-        this._ownIds.add(id);
-        if (this._ownIds.size > 2000) this._ownIds.delete(this._ownIds.values().next().value as string);
-        if (this._ack) this._ack.sent(id);
-      }
-      if (msg) this.messageStore.put(msg);
+      this._noteSent(msg);
       if (this.sendGuard) this.sendGuard.recordSend({ lineId: this.id, chat: jid, text, kind });
       this._guardStore?.touch();
       if (this.naturalness) this.naturalness.record({ lineId: this.id, chat: jid, kind, text });
       return msg;
     };
     return this.sendGuard ? this.sendGuard.enqueue(this.id, run) : run();
+  }
+
+  private _noteSent(msg: WaMessage | undefined): void {
+    const id = msg && msg.key && msg.key.id;
+    if (id) {
+      this._ownIds.add(id);
+      if (this._ownIds.size > 2000) this._ownIds.delete(this._ownIds.values().next().value as string);
+      if (this._ack) this._ack.sent(id);
+    }
+    if (msg) this.messageStore.put(msg);
+  }
+
+  /** Runs something SendGuard caps by day, in the line's queue. It counts only if it worked. */
+  private _act<T>(action: GuardedAction, method: OptionalMethod, wait: number | boolean, fn: (conn: Connection) => Promise<T>): Promise<T> {
+    const run = async () => {
+      const conn = this._openConn(method);
+      this.sendGuard?.checkAction({ lineId: this.id, action, connectedAt: this.connectedAt, linkedAt: this.linkedAt });
+      const result = await fn(conn);
+      this.sendGuard?.recordAction(this.id, action);
+      this._guardStore?.touch();
+      return result;
+    };
+    return this._waitingOut(wait, async () => (this.sendGuard ? this.sendGuard.enqueue(this.id, run) : run()));
+  }
+
+  // ---- statuses ---------------------------------------------------------
+
+  /**
+   * Posts a status, visible for 24 hours.
+   * @param content a text, `{ text }`, `{ image, caption }`, `{ video, caption }` or `{ audio }` (a voice note)
+   * @returns the message: `receipt` events with its id say who has seen it
+   */
+  async postStatus(content: string | Record<string, any>, { to, wait = false, backgroundColor, font }: PostStatusOptions): Promise<WaMessage | undefined> {
+    const body = typeof content === 'string' ? { text: content } : content;
+    const kind = STATUS_CONTENT.find((k) => body?.[k]);
+    if (!kind) throw new TypeError('postStatus: a status is a text, an image, a video or an audio');
+    if (backgroundColor !== undefined && !/^#[0-9a-f]{6}$/i.test(backgroundColor)) throw new TypeError(`postStatus: backgroundColor must look like #1f7a5c, not "${backgroundColor}"`);
+    const audience = this._people(to, 'postStatus');
+    if (!audience.length) throw new TypeError('postStatus: say who can see it with { to: [phones] }');
+    const background = backgroundColor ?? (kind === 'text' ? '#1f3a5f' : undefined);
+    const style: StatusStyle = { ...(background ? { backgroundColor: background } : {}), ...(font !== undefined ? { font } : {}) };
+    return this._act('status', 'postStatus', wait, async (conn) => {
+      const msg = await conn.postStatus!(kind === 'audio' ? { ptt: true, ...body } : body, audience, style);
+      this._noteSent(msg);
+      const now = Date.now();
+      for (const [id, a] of this._audiences) if (now - a.at > STATUS_TTL_MS) this._audiences.delete(id);
+      if (msg?.key.id) this._audiences.set(msg.key.id, { to: audience, at: now });
+      return msg;
+    });
+  }
+
+  /**
+   * Deletes a status of this line for everybody.
+   * @param opts.to who could see it; only needed if the process restarted since it was posted
+   */
+  async deleteStatus(msg: Pick<WaMessage, 'key'>, { to }: { to?: string[] } = {}): Promise<void> {
+    const id = msg?.key?.id;
+    if (!id) throw new TypeError('deleteStatus: pass the message postStatus() returned');
+    const audience = to ? this._people(to, 'deleteStatus') : this._audiences.get(id)?.to;
+    if (!audience?.length) throw new TypeError('deleteStatus: this process did not post it; say who could see it with { to: [phones] }');
+    await this._openConn('deleteStatus').deleteStatus!({ remoteJid: STATUS_JID, fromMe: true, id }, audience);
+    this._audiences.delete(id);
+  }
+
+  /**
+   * Contacts' statuses that have not expired, oldest first; `from` narrows it
+   * to one person (phone number or JID). WhatsApp delivers each status once:
+   * the list starts with what was up when the device was linked and is kept in
+   * memory, so it is empty after a restart.
+   */
+  statuses({ from }: { from?: string } = {}): StatusUpdate[] { return this._statuses.list(from); }
+
+  /**
+   * Marks a status as seen: its author gets this line among the viewers, unless
+   * the account has read receipts turned off.
+   */
+  async viewStatus(status: StatusUpdate): Promise<void> {
+    if (!status?.message?.key) throw new TypeError('viewStatus: pass a status from statuses() or the statusPosted event');
+    if (!this._conn || this.state !== 'open') throw Object.assign(new Error('The line is not connected'), { code: 'LINE_OFFLINE' });
+    await this._conn.read([status.message.key]);
+    status.viewed = true;
+  }
+
+  // ---- groups -----------------------------------------------------------
+
+  /**
+   * Creates a group with these people (phone numbers or JIDs); this account is
+   * its admin. Look at `notAdded`: privacy settings keep some people out.
+   */
+  async createGroup(subject: string, members: string[], { description, wait = false }: CreateGroupOptions = {}): Promise<CreatedGroup> {
+    const name = String(subject ?? '').trim();
+    if (!name) throw new TypeError('createGroup: the group needs a name');
+    if ([...name].length > MAX_SUBJECT) throw new TypeError(`createGroup: the name can have up to ${MAX_SUBJECT} characters`);
+    const people = this._people(members, 'createGroup');
+    if (!people.length) throw new TypeError('createGroup: add at least one person');
+    return this._act('group', 'createGroup', wait, async (conn) => {
+      const group = await conn.createGroup!(name, people);
+      // the bot may speak first in its own group
+      this.sendGuard?.recordIncoming(this.id, group.id);
+      if (description) {
+        // the group exists by now: losing its id over this would be worse
+        await this._openConn('setGroupDescription').setGroupDescription!(group.id, description)
+          .catch((error: unknown) => this.emit('warn', { code: 'GROUP_DESCRIPTION_FAILED', group: group.id, error }));
+      }
+      return group;
+    });
+  }
+
+  /** The invite link of a group this account administers. */
+  async groupInviteLink(id: string): Promise<string> {
+    return `https://chat.whatsapp.com/${await this._openConn('groupInviteCode').groupInviteCode!(id)}`;
+  }
+
+  /** Phones or JIDs to unique user JIDs, without this account. */
+  private _people(list: string[], method: string): string[] {
+    if (!Array.isArray(list)) throw new TypeError(`${method}: expected a list of phone numbers`);
+    const me = this.me?.id?.split(/[:@]/)[0];
+    const jids = [...new Set(list.map(toJid))];
+    const wrong = jids.find((j) => !/@(s\.whatsapp\.net|lid)$/.test(j));
+    if (wrong) throw new TypeError(`${method}: "${wrong}" is not a person`);
+    return jids.filter((j) => j !== `${me}@s.whatsapp.net`);
   }
 
   /**
@@ -638,7 +814,7 @@ export class Line extends EventEmitter<LineEvents> {
   }
 
   /**
-   * The engine's socket, for what `Line` does not cover yet (groups, profiles,
+   * The engine's socket, for what `Line` does not cover yet (managing groups, profiles,
    * privacy…): `line.socket?.groupMetadata(jid)`. Null while disconnected, and
    * a new object after every reconnect. Sending through it skips SendGuard, and
    * its methods may change in a minor version.
@@ -745,7 +921,7 @@ export class Line extends EventEmitter<LineEvents> {
   }
 
   /** The live connection, if it is open and the transport implements `method`. */
-  private _openConn(method: 'updateBlock' | 'fetchBlocklist' | 'rejectCall' | 'downloadMedia'): Connection {
+  private _openConn(method: OptionalMethod): Connection {
     if (!this._conn || this.state !== 'open') {
       const err: LineError = new Error('The line is not connected');
       err.code = 'LINE_OFFLINE';

@@ -100,6 +100,10 @@ export const processHistoryMessage = (item, logger) => {
                 chats.push(chat);
             }
             break;
+        case proto.HistorySync.HistorySyncType.INITIAL_STATUS_V3:
+            // the statuses still visible when the device was linked
+            messages.push(...(item.statusV3Messages || []).filter(m => m.key?.id && m.message));
+            break;
         case proto.HistorySync.HistorySyncType.PUSH_NAME:
             for (const c of item.pushnames) {
                 contacts.push({ id: c.id, notify: c.pushname });

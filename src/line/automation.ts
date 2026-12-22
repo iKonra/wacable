@@ -29,15 +29,20 @@ export class TimeoutError extends Error {
   readonly code = 'TIMEOUT';
 }
 
-/** The text of a message, whatever its type (text, caption, button reply…). */
-export function textOf(msg: WaMessage | null | undefined): string | undefined {
+/** The content of a message without the containers WhatsApp puts around it (ephemeral, view once…). */
+export function contentOf(msg: WaMessage | null | undefined): Record<string, any> | null | undefined {
   let m: Record<string, any> | null | undefined = msg?.message;
-  // unwrap the containers WhatsApp puts around content
   for (let i = 0; i < 4 && m; i++) {
     const inner = m.ephemeralMessage?.message ?? m.viewOnceMessage?.message ?? m.viewOnceMessageV2?.message ?? m.documentWithCaptionMessage?.message ?? m.editedMessage?.message;
     if (!inner) break;
     m = inner;
   }
+  return m;
+}
+
+/** The text of a message, whatever its type (text, caption, button reply…). */
+export function textOf(msg: WaMessage | null | undefined): string | undefined {
+  const m = contentOf(msg);
   if (!m) return undefined;
   return (
     m.conversation ??

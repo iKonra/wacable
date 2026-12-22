@@ -9,6 +9,8 @@ import * as fingerprint from './identity/fingerprint';
 // lines
 export { Line, defaultTransport, kindOf } from './line/line';
 export type { LineOptions, LineEvents, LineInfo, LineState, SendOptions, CallOptions, MessageContext, ContentKind } from './line/line';
+export type { PostStatusOptions, CreateGroupOptions } from './line/line';
+export type { StatusUpdate, StatusDeleted, StatusKind } from './line/statuses';
 export type { VoiceCall, VoiceCallState } from './voip/calls';
 export type { AudioCodec } from './voip/codec';
 export * from './line/line-manager';

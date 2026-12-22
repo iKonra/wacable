@@ -21,6 +21,8 @@
  *  - Past the daily cap the line keeps answering, one message every few
  *    seconds, so nobody is left waiting (`LINE_PACED` with `retryInMs`).
  *
+ *  - Statuses and new groups have a daily cap of their own (`checkAction`).
+ *
  * Blocks that lift by themselves carry `retryInMs`, so callers can queue the
  * message and send it later automatically.
  *
@@ -62,7 +64,14 @@ export interface SendLimits {
   rejectionMax: number;
   rejectionCooldownMs: number;
   restrictionCodes: string[];
+  /** statuses posted per day */
+  statusesPerDay: number;
+  /** groups created per day */
+  groupsPerDay: number;
 }
+
+/** What is limited by day and not by contact. */
+export type GuardedAction = 'status' | 'group';
 
 export const DEFAULT_LIMITS: Readonly<SendLimits> = Object.freeze<SendLimits>({
   replyWindowMs: 7 * 24 * 60 * 60 * 1000,
@@ -92,14 +101,16 @@ export const DEFAULT_LIMITS: Readonly<SendLimits> = Object.freeze<SendLimits>({
   rejectionWindowMs: 10 * 60 * 1000,
   rejectionMax: 3,
   rejectionCooldownMs: 15 * 60 * 1000,
-  restrictionCodes: ['463']
+  restrictionCodes: ['463'],
+  statusesPerDay: 30,
+  groupsPerDay: 5
 });
 
 const DAY = 24 * 60 * 60 * 1000;
 
 export type SendBlockCode =
   | 'LINE_AT_RISK' | 'LINE_OFFLINE' | 'LINE_WARMUP' | 'LINE_COOLDOWN' | 'NOT_A_REPLY' | 'LINE_RESTRICTED'
-  | 'TOO_LONG' | 'LINE_RATE' | 'CHAT_BURST' | 'UNANSWERED' | 'BROADCAST' | 'LINE_PACED';
+  | 'TOO_LONG' | 'LINE_RATE' | 'CHAT_BURST' | 'UNANSWERED' | 'BROADCAST' | 'LINE_PACED' | 'DAILY_LIMIT';
 
 export class SendBlockedError extends Error {
   code: SendBlockCode;
@@ -141,6 +152,7 @@ interface LineState {
   restrictedUntil: number;
   cooldownUntil: number;
   slots: Map<string, number>;
+  actions: Record<GuardedAction, number[]>;
 }
 
 export interface EffectiveLimits { perDay: number; perMinute: number; ramp: boolean; restricted: boolean }
@@ -167,7 +179,7 @@ export interface SendCheckContext {
 export interface SendGuardSnapshot {
   v: 1;
   at: number;
-  lines: Record<string, { sends: number[]; unanswered: Record<string, number>; lastIn: Record<string, number>; restrictedUntil: number; cooldownUntil: number }>;
+  lines: Record<string, { sends: number[]; unanswered: Record<string, number>; lastIn: Record<string, number>; restrictedUntil: number; cooldownUntil: number; actions?: Partial<Record<GuardedAction, number[]>> }>;
 }
 
 export class SendGuard {
@@ -187,7 +199,7 @@ export class SendGuard {
   private _state(lineId: string): LineState {
     let s = this._lines.get(lineId);
     if (!s) {
-      s = { sends: [], chatSends: new Map(), prints: new Map(), unanswered: new Map(), lastIn: new Map(), queue: Promise.resolve(), lastSendAt: 0, rejections: [], restrictedUntil: 0, cooldownUntil: 0, slots: new Map() };
+      s = { sends: [], chatSends: new Map(), prints: new Map(), unanswered: new Map(), lastIn: new Map(), queue: Promise.resolve(), lastSendAt: 0, rejections: [], restrictedUntil: 0, cooldownUntil: 0, slots: new Map(), actions: { status: [], group: [] } };
       this._lines.set(lineId, s);
     }
     return s;
@@ -329,6 +341,34 @@ export class SendGuard {
     }
   }
 
+  /**
+   * `check()` for posting a status or creating a group: the line's own state
+   * and a daily cap. The rules about contacts do not apply.
+   */
+  checkAction({ lineId, action, connectedAt, linkedAt, now = Date.now() }: { lineId: string; action: GuardedAction; connectedAt: number; linkedAt?: number; now?: number }): true {
+    if (!connectedAt) throw new SendBlockedError('LINE_OFFLINE', 'The line is not connected.');
+    const warm = this.warmupRemainingMs({ connectedAt, linkedAt, now });
+    if (warm > 0) throw new SendBlockedError('LINE_WARMUP', 'The connection just (re)started; try again shortly.', warm);
+    const s = this._state(lineId);
+    if (s.cooldownUntil > now) throw new SendBlockedError('LINE_COOLDOWN', 'WhatsApp rejected several sends in a row; the line is paused to avoid a harsher penalty.', s.cooldownUntil - now);
+    if (action === 'group' && s.restrictedUntil > now) throw new SendBlockedError('LINE_RESTRICTED', 'WhatsApp restricted this line; creating groups now would make it worse.', s.restrictedUntil - now);
+    const done = s.actions[action];
+    prune(done, now - DAY);
+    const max = action === 'group' ? this.limits.groupsPerDay : this.limits.statusesPerDay;
+    if (done.length >= max) {
+      const freeAt = max > 0 ? done[done.length - max]! + DAY : 0;
+      throw new SendBlockedError('DAILY_LIMIT', `This line reached its limit of ${max} ${action === 'group' ? 'new groups' : 'statuses'} per day.`, freeAt - now);
+    }
+    return true;
+  }
+
+  /** A status was posted or a group created. */
+  recordAction(lineId: string, action: GuardedAction, now = Date.now()): void {
+    const s = this._state(lineId);
+    s.actions[action].push(now);
+    s.lastSendAt = now;
+  }
+
   /** The contact wrote: resets "unanswered" and opens the reply window. */
   recordIncoming(lineId: string, chat: string, now = Date.now()): void {
     const s = this._state(lineId);
@@ -399,7 +439,8 @@ export class SendGuard {
         unanswered: Object.fromEntries(s.unanswered),
         lastIn: Object.fromEntries([...s.lastIn].filter(([, t]) => now - t < this.limits.replyWindowMs)),
         restrictedUntil: s.restrictedUntil,
-        cooldownUntil: s.cooldownUntil
+        cooldownUntil: s.cooldownUntil,
+        actions: { status: s.actions.status.filter((t) => now - t < DAY), group: s.actions.group.filter((t) => now - t < DAY) }
       };
     }
     return { v: 1, at: now, lines };
@@ -416,6 +457,9 @@ export class SendGuard {
       s.lastIn = new Map(Object.entries(d.lastIn || {}));
       s.restrictedUntil = Number(d.restrictedUntil) || 0;
       s.cooldownUntil = Number(d.cooldownUntil) || 0;
+      for (const action of ['status', 'group'] as const) {
+        s.actions[action] = (d.actions?.[action] || []).filter((t) => now - t < DAY).sort((a, b) => a - b);
+      }
       n++;
     }
     return n;

@@ -44,6 +44,9 @@ keys are behind, and some messages would not decrypt.
 | `downloadMediaMessage(msg, 'buffer', …)` | `line.downloadMedia(msg)` |
 | `sock.readMessages([msg.key])` | `line.read([msg.key])` |
 | `sock.requestPairingCode(phone)` | `line.requestPairingCode(phone)` |
+| `sock.sendMessage('status@broadcast', …, { statusJidList })` | `line.postStatus(content, { to })` |
+| `messages.upsert` with `remoteJid: 'status@broadcast'` | `line.on('statusPosted', …)`, `line.statuses()` |
+| `sock.groupCreate(subject, jids)` | `line.createGroup(subject, phones)` |
 | `sock.groupMetadata(jid)` and the rest | `line.socket?.groupMetadata(jid)` |
 
 `line.send()` shows "typing…" before each message. Pass `{ typing: false }` to
@@ -53,8 +56,8 @@ skip it.
 
 - **New features come later.** The engine is based on 7.0.1; what Baileys
   added afterwards is not here unless the changelog says so.
-- **Groups, communities, newsletters and profiles have no API of their own.**
-  They are reachable on `line.socket`, without a stability promise.
+- **Managing groups, communities, newsletters and profiles has no API of its
+  own.** They are reachable on `line.socket`, without a stability promise.
 - **History.** wacable does not ask for the full chat history.
 - **Community.** Baileys has far more users, answers and examples.
 

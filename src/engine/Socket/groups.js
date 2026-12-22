@@ -337,7 +337,9 @@ export const extractGroupMetadata = (result) => {
                 phoneNumber: isLidUser(attrs.jid) && isPnUser(attrs.phone_number) ? attrs.phone_number : undefined,
                 lid: isPnUser(attrs.jid) && isLidUser(attrs.lid) ? attrs.lid : undefined,
                 username: attrs.participant_username || attrs.username || undefined,
-                admin: (attrs.type || null)
+                admin: (attrs.type || null),
+                // creating a group: this one could not be added (403 = their privacy settings)
+                ...(attrs.error ? { error: attrs.error } : {})
             };
         }),
         ephemeralDuration: eph ? +eph : undefined

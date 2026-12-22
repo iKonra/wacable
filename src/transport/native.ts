@@ -21,7 +21,8 @@ import makeWASocket, {
 import type { CallAdapter } from '../voip/calls';
 import { languageForCountry } from '../identity/fingerprint';
 import { noopLogger } from '../util/logger';
-import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, Receipt, RestrictionUpdate, Transport, WaVersion } from './transport';
+import { STATUS_JID } from '../line/statuses';
+import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, CreatedGroup, Receipt, RestrictionUpdate, Transport, WaVersion } from './transport';
 
 /** proto.WebMessageInfo.Status: DELIVERY_ACK = 3, READ = 4, PLAYED = 5 */
 const RECEIPT_STATUS: Record<number, Receipt['status']> = { 3: 'delivered', 4: 'read', 5: 'played' };
@@ -39,6 +40,19 @@ export function toRestriction(lock: { isActive?: boolean; timeEnforcementEnds?: 
     ...(until > 0 ? { until } : {}),
     ...(lock.enforcementType ? { reason: String(lock.enforcementType) } : {})
   };
+}
+
+/** The engine's answer to "create group": who got in and who did not. */
+export function toCreatedGroup(meta: { id: string; subject: string; participants: any[] }): CreatedGroup {
+  const members: CreatedGroup['members'] = [];
+  const notAdded: CreatedGroup['notAdded'] = [];
+  for (const p of meta.participants) {
+    const pn = [p.id, p.phoneNumber].find((j) => typeof j === 'string' && j.endsWith('@s.whatsapp.net'));
+    const who = { id: p.id as string, ...(pn ? { phone: bareUser(pn).split('@')[0]! } : {}) };
+    if (p.error) notAdded.push({ ...who, code: String(p.error) });
+    else members.push({ ...who, admin: !!p.admin });
+  }
+  return { id: meta.id, subject: meta.subject, members, notAdded };
 }
 
 let languagePatched = false;
@@ -120,6 +134,10 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         }
       });
       sock.ev.on('messages.upsert', (up) => conn.emit('messages', up));
+      sock.ev.on('messaging-history.set', ({ messages }: { messages: any[] }) => {
+        const statuses = (messages || []).filter((m) => m?.key?.remoteJid === STATUS_JID);
+        if (statuses.length) conn.emit('statuses', statuses);
+      });
       // Delivery / read / played receipts for what we sent: 1:1 chats arrive as
       // status updates, groups as per-member receipts.
       sock.ev.on('messages.update', (updates: any[]) => {
@@ -168,6 +186,9 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
       const touch = (node: BinaryNodeLike) => { if (node && node.attrs && node.attrs.offline != null) conn.emit('offline:activity'); };
       const callAdapter = makeCallAdapter(sock as any, ws);
       for (const ev of OFFLINE_NODE_EVENTS) ws.on(ev, touch);
+      // Each status is encrypted for the people it is for. This account goes
+      // in too, or the status would not show up on its own phone.
+      const statusJidList = (audience: string[]) => [...new Set([...audience, bareUser((auth.creds as any).me.id)])];
 
       Object.assign(conn, {
         sock,
@@ -188,6 +209,21 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
             if (![404, 410].includes(err?.output?.statusCode)) throw err;
             return get(await sock.updateMediaMessage(msg));
           }
+        },
+        postStatus: (content: any, audience: string[], style: any) => sock.sendMessage(STATUS_JID, content, { ...style, statusJidList: statusJidList(audience) }),
+        deleteStatus: async (key: any, audience: string[]) => { await sock.sendMessage(STATUS_JID, { delete: key }, { statusJidList: statusJidList(audience) }); },
+        createGroup: async (subject: string, members: string[]) => {
+          const meta = await sock.groupCreate(subject, members);
+          for (const p of meta.participants) {
+            if (!p.phoneNumber && p.id.endsWith('@lid')) p.phoneNumber = (await sock.signalRepository.lidMapping.getPNForLID(p.id)) || undefined;
+          }
+          return toCreatedGroup(meta);
+        },
+        setGroupDescription: (id: string, description: string) => sock.groupUpdateDescription(id, description),
+        groupInviteCode: async (id: string) => {
+          const code = await sock.groupInviteCode(id);
+          if (!code) throw new Error(`WhatsApp gave no invite code for ${id}`);
+          return code;
         },
         raw: sock,
         requestPairingCode: (phone: string) => sock.requestPairingCode(String(phone).replace(/[^0-9]/g, '')),

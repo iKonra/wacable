@@ -5,6 +5,8 @@ with the [README](../README.md).
 
 - [Lines and the LineManager](#lines-and-the-linemanager)
 - [Receiving and answering](#receiving-and-answering)
+- [Statuses](#statuses)
+- [Creating groups](#creating-groups)
 - [Testing your bot](#testing-your-bot)
 - [Close reasons and reconnects](#close-reasons-and-reconnects)
 - [Sessions on disk](#sessions-on-disk)
@@ -71,7 +73,7 @@ manager.on('message', async (line, msg, { done, replay }) => {
 ```
 
 `message` fires for private chats and groups; `msg.key.remoteJid` ends in
-`@g.us` for groups.
+`@g.us` for groups. Contacts' [statuses](#statuses) have an event of their own.
 
 **A listener that fails does not take the process down.** If an async listener
 rejects, you get a `warn` event with `code: 'HANDLER_FAILED'`, the `event` and
@@ -79,7 +81,7 @@ the `error`. If nobody listens to `warn`, it stays an uncaught error, so it is
 never silent. With a journal, the message was not marked `done()` and is
 replayed after the next connection.
 
-**What `Line` does not cover yet** (groups, profiles, privacy…) is on the
+**What `Line` does not cover yet** (managing groups, profiles, privacy…) is on the
 engine's socket:
 
 ```js
@@ -89,6 +91,66 @@ const group = await line.socket?.groupMetadata('12036304@g.us');
 `line.socket` is `null` while disconnected and a new object after every
 reconnect, so read it each time. Sending through it skips SendGuard, and its
 methods may change in a minor version.
+
+## Statuses
+
+The 24-hour posts, also called stories.
+
+```js
+// post: say who can see it
+const status = await line.postStatus('Open until 8', {
+  to: ['5491100000001', '5491100000002'],
+  backgroundColor: '#1f7a5c'
+});
+await line.postStatus({ image: buffer, caption: 'New in' }, { to: customers }); // also { video }, { audio }
+await line.deleteStatus(status);
+
+// see
+manager.on('statusPosted', async (line, status) => {
+  console.log(status.name, status.kind, status.text);
+  if (status.kind !== 'text') await line.downloadMedia(status.message);
+  await line.viewStatus(status);                    // its author sees that you saw it
+  await line.reply(status.message, 'Looks great');  // a private message to its author
+});
+line.statuses();                          // the ones that have not expired
+line.statuses({ from: '5491100000001' }); // of one person
+```
+
+- **`to` is required.** WhatsApp encrypts a status for each person, and wacable
+  does not keep your address book. Someone who does not have this number among
+  their contacts will not see it, and WhatsApp does not say so.
+- **Who saw it**: `receipt` events with the id of the message, `status: 'read'`
+  and the viewer in `participant`.
+- **WhatsApp delivers each status once** and has no way to ask for it again.
+  `statuses()` starts with the ones that were up when the device was linked and
+  lives in memory: after a restart it is empty. Save what you need in
+  `statusPosted`.
+- `viewStatus()` tells nobody if the account has read receipts turned off.
+- `deleteStatus()` goes to the people who could see it. After a restart, pass
+  them again: `deleteStatus(status, { to })`.
+- With SendGuard, `reply()` to a status follows the usual rule: only people who
+  wrote to you in the last 7 days. Posting a status is not writing to you.
+
+## Creating groups
+
+```js
+const group = await line.createGroup('Neighbours', ['5491100000001', '5491100000002'], {
+  description: 'Building news'
+});
+await line.send(group.id, 'Welcome!');
+
+if (group.notAdded.length) {
+  const link = await line.groupInviteLink(group.id); // give it to them another way
+}
+```
+
+`notAdded` lists who WhatsApp left out, usually with code `403`: their privacy
+settings do not let this account add them. Only add people who agreed to it:
+adding strangers to groups gets a number reported. SendGuard allows 5 new
+groups a day.
+
+To manage a group afterwards (add, remove, promote, rename) use the engine's
+socket: `line.socket?.groupParticipantsUpdate(group.id, [jid], 'add')`.
 
 ## Testing your bot
 
@@ -121,7 +183,10 @@ test('answers with the menu', async () => {
 | `user.waitForReply(match)` | the next message from the bot that matches; the error lists what it did send |
 | `user.ask(content, match)` | both |
 | `user.expectSilence(ms)` | fails if the bot answers |
-| `user.read()` | blue ticks |
+| `user.read()` | blue ticks, on statuses too |
+| `user.postStatus(content)`, `user.deleteStatus(s)`, `user.sawStatus(s)` | a contact's status, and whether the bot viewed it |
+| `user.statuses` | the bot's statuses this user can see |
+| `wa.user(phone, { addable: false })` | someone the bot cannot add to groups |
 | `wa.disconnect(statusCode?)` | a network drop, or 401 logged out, 403 banned, 440 replaced, 515 restart |
 | `wa.rejectNext('463')` | the server refuses the bot's next message |
 | `wa.call(user)` | an incoming call |
@@ -230,6 +295,7 @@ SendGuard rules (all limits configurable via `new SendGuard({ limits })`):
 | `LINE_PACED` | past the daily cap (700; 250 → 500 during the first 4 days after pairing) the line keeps answering, one message every 5-15 s |
 | `LINE_RESTRICTED` | WhatsApp restricted the account: only chats active in the last 24 h and reduced caps, until the end WhatsApp reports (1 h if it does not say) |
 | `LINE_COOLDOWN` | 3 server rejections in 10 min pause the line for 15 min |
+| `DAILY_LIMIT` | 30 statuses and 5 new groups per day (`statusesPerDay`, `groupsPerDay`). WhatsApp does not publish its own limits: these are cautious guesses |
 
 Sends are serialized per line with a random 1.2-3.5 s gap, and "typing…" /
 "recording…" is shown for a time proportional to the message. Messages sent
@@ -246,7 +312,7 @@ line.on('restricted', ({ active, until, reason }) => {
 });
 ```
 
-The daily cap, the unanswered counters and the restriction survive restarts:
+The daily caps, the unanswered counters and the restriction survive restarts:
 each line keeps them in `send-guard.json` inside its session folder, written at
 most every 5 s and on `stop()`. The file holds chat ids, like the rest of the
 folder, and is deleted with the session. Turn it off with

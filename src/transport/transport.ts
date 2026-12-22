@@ -132,6 +132,39 @@ export interface RestrictionUpdate {
   reason?: string;
 }
 
+/** Someone in a group. */
+export interface GroupMember {
+  /** JID, `…@lid` on most groups */
+  id: string;
+  /** phone number, when WhatsApp says it */
+  phone?: string;
+  admin: boolean;
+}
+
+export interface GroupInfo {
+  /** `…@g.us`: what `line.send()` takes */
+  id: string;
+  subject: string;
+  members: GroupMember[];
+}
+
+/** A group just created. */
+export interface CreatedGroup extends GroupInfo {
+  /**
+   * Who WhatsApp did not add, and its code: usually `403`, their privacy
+   * settings. Send them `line.groupInviteLink(id)` instead.
+   */
+  notAdded: Array<{ id: string; phone?: string; code: string }>;
+}
+
+/** How a text or voice status looks. */
+export interface StatusStyle {
+  /** `#rrggbb`, behind a text or a voice note */
+  backgroundColor?: string;
+  /** WhatsApp's font number, for a text */
+  font?: number;
+}
+
 /**
  * A live connection. Events:
  *   'qr' (qr: string)                       pairing QR
@@ -139,6 +172,7 @@ export interface RestrictionUpdate {
  *   'close' (error)                         see core/close.describeClose
  *   'creds' ()                              credentials changed: persist them
  *   'messages' (MessagesUpsert)
+ *   'statuses' (WaMessage[])                contacts' statuses that were already up when the device was linked
  *   'ack' ({ id: string, error?: string })  server ack of an outgoing message
  *   'receipt' (Receipt)                    an outgoing message was delivered / read / played
  *   'offline:preview' | 'offline:activity' | 'offline:complete'
@@ -157,6 +191,12 @@ export interface Connection extends EventEmitter {
   requestPairingCode(phone: string): Promise<string>;
   /** downloads and decrypts the file of a message (optional) */
   downloadMedia?(msg: WaMessage): Promise<Buffer>;
+  /** posts a status that these JIDs (and this account) can see (optional, like the rest below) */
+  postStatus?(content: Record<string, any>, audience: string[], style: StatusStyle): Promise<WaMessage | undefined>;
+  deleteStatus?(key: MessageKey, audience: string[]): Promise<void>;
+  createGroup?(subject: string, members: string[]): Promise<CreatedGroup>;
+  setGroupDescription?(id: string, description: string): Promise<void>;
+  groupInviteCode?(id: string): Promise<string>;
   /** the implementation's own socket (optional; `Line.socket`) */
   raw?: unknown;
   end(reason?: Error): void;

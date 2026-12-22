@@ -21,7 +21,8 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CallEvent, Connection, ConnStatus, Transport, WaMessage } from '../transport/transport';
+import type { CallEvent, Connection, ConnStatus, CreatedGroup, MessageKey, Transport, WaMessage } from '../transport/transport';
+import { STATUS_JID } from '../line/statuses';
 import { matches, textOf, waitFor, TimeoutError, type MessageMatcher, type WaitOptions } from '../line/automation';
 
 export { textOf, TimeoutError };
@@ -74,17 +75,22 @@ function toMessage(content: Record<string, any>): Record<string, any> {
 export class FakeUser {
   /** everything the bot sent to this user (and to groups the user wrote in), oldest first */
   readonly inbox: ReceivedMessage[] = [];
+  /** the statuses of the bot this user can see */
+  readonly statuses: ReceivedMessage[] = [];
   readonly jid: string;
   private readonly chats = new Set<string>();
   private cursor = 0;
 
-  constructor(private readonly wa: FakeWhatsApp, readonly phone: string, readonly name?: string) {
+  constructor(private readonly wa: FakeWhatsApp, readonly phone: string, readonly name?: string, readonly addable = true) {
     this.jid = phone + USER_SUFFIX;
     this.chats.add(this.jid);
   }
 
   /** @internal */
   receives(chat: string): boolean { return this.chats.has(chat); }
+
+  /** @internal */
+  joins(chat: string): void { this.chats.add(chat); }
 
   /**
    * Sends a message to the bot. Waits for the line to be open, like a phone
@@ -97,9 +103,26 @@ export class FakeUser {
   async send(content: string | Record<string, any>, { group, line, timeout = DEFAULT_TIMEOUT }: { group?: string; line?: string; timeout?: number } = {}): Promise<WaMessage> {
     const chat = group ? (group.includes('@') ? group : `${group}@g.us`) : this.jid;
     this.chats.add(chat);
+    return this.deliver(chat, content, { line, timeout, inGroup: !!group });
+  }
+
+  /** Posts a status the bot can see (the `statusPosted` event). Same content as `send()`. */
+  postStatus(content: string | Record<string, any>, { line, timeout = DEFAULT_TIMEOUT }: { line?: string; timeout?: number } = {}): Promise<WaMessage> {
+    return this.deliver(STATUS_JID, content, { line, timeout, inGroup: true });
+  }
+
+  /** Deletes a status this user posted. */
+  async deleteStatus(status: WaMessage, { line, timeout = DEFAULT_TIMEOUT }: { line?: string; timeout?: number } = {}): Promise<void> {
+    await this.deliver(STATUS_JID, { protocolMessage: { type: 0, key: status.key } }, { line, timeout, inGroup: true });
+  }
+
+  /** Has the bot seen this status (`line.viewStatus()`)? */
+  sawStatus(status: WaMessage): boolean { return this.wa.reads.some((k) => k.remoteJid === STATUS_JID && k.id === status.key.id); }
+
+  private async deliver(chat: string, content: string | Record<string, any>, { line, timeout, inGroup }: { line?: string; timeout: number; inGroup: boolean }): Promise<WaMessage> {
     const conn = await this.wa.waitForOpen(line, timeout);
     const msg: WaMessage = {
-      key: { remoteJid: chat, id: this.wa.nextId('IN'), fromMe: false, ...(group ? { participant: this.jid } : {}) },
+      key: { remoteJid: chat, id: this.wa.nextId('IN'), fromMe: false, ...(inGroup ? { participant: this.jid } : {}) },
       message: toMessage(typeof content === 'string' ? { text: content } : content),
       messageTimestamp: Math.floor(Date.now() / 1000),
       ...(this.name ? { pushName: this.name } : {})
@@ -156,9 +179,9 @@ export class FakeUser {
     if (got) throw new Error(`Expected no reply to ${this.name ?? this.phone}, but the bot sent ${JSON.stringify(textOf(got) ?? got.content)}`);
   }
 
-  /** Blue ticks on everything the bot sent to this user. */
+  /** Blue ticks on everything the bot sent to this user, its statuses included. */
   read(): void {
-    for (const m of this.inbox) this.wa.receipt(m, 'read', this.jid);
+    for (const m of [...this.inbox, ...this.statuses]) this.wa.receipt(m, 'read', this.jid);
   }
 }
 
@@ -170,6 +193,8 @@ export class FakeWhatsApp {
   readonly files = new Map<string, Buffer>();
   /** everything the bot sent, to anyone */
   readonly sent: ReceivedMessage[] = [];
+  /** every message or status the bot marked as read */
+  readonly reads: MessageKey[] = [];
   private readonly users = new Map<string, FakeUser>();
   private readonly conns = new Map<string, FakeConnection>();
   private readonly origin = new WeakMap<ReceivedMessage, string>();
@@ -197,11 +222,14 @@ export class FakeWhatsApp {
     return { transport: this.transport, authRoot: this.dir };
   }
 
-  /** Someone who can write to the bot. The same phone gives the same user. */
-  user(phone: string, { name }: { name?: string } = {}): FakeUser {
+  /**
+   * Someone who can write to the bot. The same phone gives the same user.
+   * @param opts.addable false: their privacy settings keep the bot from adding them to groups
+   */
+  user(phone: string, { name, addable }: { name?: string; addable?: boolean } = {}): FakeUser {
     const id = digits(phone);
     let user = this.users.get(id);
-    if (!user) this.users.set(id, (user = new FakeUser(this, id, name)));
+    if (!user) this.users.set(id, (user = new FakeUser(this, id, name, addable)));
     return user;
   }
 
@@ -251,7 +279,7 @@ export class FakeWhatsApp {
   /** @internal */
   receipt(msg: ReceivedMessage, status: 'delivered' | 'read', participant: string): void {
     const conn = this.conns.get(this.origin.get(msg) ?? '');
-    const group = msg.key.remoteJid?.endsWith('@g.us');
+    const group = msg.key.remoteJid?.endsWith('@g.us') || msg.key.remoteJid === STATUS_JID;
     conn?.emit('receipt', { id: msg.key.id, remoteJid: msg.key.remoteJid, status, ...(group ? { participant } : {}) });
   }
 
@@ -299,7 +327,18 @@ export class FakeWhatsApp {
       ping: async () => {},
       requestOfflineBatch: async () => {},
       presence: async () => {},
-      read: async () => {},
+      read: async (keys: MessageKey[]) => { this.reads.push(...keys); },
+      postStatus: async (content: Record<string, any>, audience: string[]) => this.deliverStatus(conn, content, audience),
+      deleteStatus: async (key: MessageKey) => {
+        await new Promise((r) => setImmediate(r)); // after a status posted just before
+        for (const user of this.users.values()) {
+          const i = user.statuses.findIndex((s) => s.key.id === key.id);
+          if (i >= 0) user.statuses.splice(i, 1);
+        }
+      },
+      createGroup: async (subject: string, members: string[]) => this.createGroup(subject, members),
+      setGroupDescription: async () => {},
+      groupInviteCode: async (id: string) => `FAKE${id.split('@')[0]}`,
       downloadMedia: async (msg: WaMessage) => {
         const file = this.files.get(msg.key.id ?? '');
         if (!file) throw new Error('This message has no file: send one with user.send({ image: buffer })');
@@ -326,6 +365,33 @@ export class FakeWhatsApp {
       } else open();
     });
     return conn;
+  }
+
+  private createGroup(subject: string, members: string[]): CreatedGroup {
+    const id = `${this.nextId('1203630')}@g.us`;
+    const group: CreatedGroup = { id, subject, members: [{ id: this.me + USER_SUFFIX, phone: this.me, admin: true }], notAdded: [] };
+    for (const jid of members) {
+      const user = this.user(jid.split('@')[0]!);
+      if (!user.addable) { group.notAdded.push({ id: jid, phone: user.phone, code: '403' }); continue; }
+      user.joins(id);
+      group.members.push({ id: jid, phone: user.phone, admin: false });
+    }
+    return group;
+  }
+
+  private deliverStatus(conn: FakeConnection, content: Record<string, any>, audience: string[]): WaMessage {
+    const msg: ReceivedMessage = {
+      key: { remoteJid: STATUS_JID, id: this.nextId('OUT'), fromMe: true },
+      message: toMessage(content), messageTimestamp: Math.floor(Date.now() / 1000), content
+    };
+    setImmediate(() => {
+      conn.emit('ack', { id: msg.key.id });
+      this.origin.set(msg, conn.lineId);
+      this.sent.push(msg);
+      for (const jid of audience) this.user(jid.split('@')[0]!).statuses.push(msg);
+      this.events.emit('sent');
+    });
+    return msg;
   }
 
   private deliver(conn: FakeConnection, jid: string, content: Record<string, any>, opts?: Record<string, any>): WaMessage {
