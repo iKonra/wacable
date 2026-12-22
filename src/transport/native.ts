@@ -14,6 +14,7 @@
  */
 import { EventEmitter } from 'node:events';
 import makeWASocket, {
+  downloadMediaMessage,
   DEFAULT_CONNECTION_CONFIG, encodeSignedDeviceIdentity, encodeWAMessage, generateMessageID, initAuthCreds, makeCacheableSignalKeyStore, proto,
   unpadRandomMax16
 } from '../engine/index.js';
@@ -91,7 +92,8 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         browser: identity.browser as [string, string, string],
         countryCode: identity.country,
         ...(version ? { version } : {}),
-        ...(agent ? { agent, fetchAgent: agent } : {}),
+        // uploads use fetchAgent, downloads (media, history, app state) options.agent
+        ...(agent ? { agent, fetchAgent: agent, options: { agent } } : {}),
         ...(trace ? { trace } : {}),
         getMessage: getMessage as any,
         msgRetryCounterCache: retryCache as any,
@@ -177,6 +179,17 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         send: (jid: string, content: any, opts?: any) => sock.sendMessage(jid, content, opts),
         presence: (jid: string, type: any) => sock.sendPresenceUpdate(type, jid),
         read: (keys: any[]) => sock.readMessages(keys),
+        downloadMedia: async (msg: any) => {
+          const get = (m: any) => downloadMediaMessage(m, 'buffer', { options: agent ? { agent } : {} } as any) as Promise<Buffer>;
+          try {
+            return await get(msg);
+          } catch (err: any) {
+            // WhatsApp drops files after a while: ask the sender's phone for it again, once
+            if (![404, 410].includes(err?.output?.statusCode)) throw err;
+            return get(await sock.updateMediaMessage(msg));
+          }
+        },
+        raw: sock,
         requestPairingCode: (phone: string) => sock.requestPairingCode(String(phone).replace(/[^0-9]/g, '')),
         end: (reason?: Error) => { try { sock.end(reason); } catch { /* already closed */ } },
         logout: () => sock.logout(),

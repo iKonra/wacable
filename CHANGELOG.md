@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **New — try it with npx**: `npx @ikonra/wacable` links a phone (QR, or a code
+  with `--phone`) and answers "ping". `npx @ikonra/wacable init <folder>`
+  starts a bot project, tests included.
+- **New — test bots without a phone**: `@ikonra/wacable/testing` is a fake
+  WhatsApp that drives real lines: users who write, wait for replies or expect
+  silence, files, groups, receipts, drops, bans, rejections and pairing.
+- **New — `line.downloadMedia(msg)`**: the file of a message, decrypted. If
+  WhatsApp no longer has it, the sender's phone is asked for it once.
+- **New — `line.reply(msg, content)`**, and `line.send()` takes a plain text.
+- **New — `line.send(…, { wait })`**: waits out SendGuard's temporary blocks
+  (warm-up, rate, pacing) instead of throwing.
+- **New — `renderQr()`**: the pairing QR in the terminal, with no extra package.
+- **New — `line.socket`**: the engine's socket, for what `Line` does not cover.
+- **Changed — a listener that rejects no longer ends the process**: it arrives
+  as a `HANDLER_FAILED` warning. With nobody listening to `warn` it is still an
+  uncaught error.
+- **Fixed — downloads ignored the proxy**: history, app state and media were
+  downloaded from the server's own IP even when the line had a proxy.
+- **Fixed**: a media download cut half way hung forever; it now fails.
+- **Smaller — 9.6 → 5.1 MB unpacked**: the ESM and CommonJS builds share one
+  copy of the protobuf schema, and an analytics table nobody used is gone.
+- **Docs**: shorter README, also in Spanish; everything else moved to
+  `docs/GUIDE.md`; `docs/FROM-BAILEYS.md`. Claims about other clients that
+  their recent versions made untrue are gone.
 - **Faster — binary frame codec**: every frame the client sends or receives
   goes through it. Encoding writes into one growable buffer instead of an
   array of bytes, and both sides drop the closures they rebuilt for every

@@ -294,7 +294,35 @@ export async function generateThumbnail(file, mediaType, options) {
         originalImageDimensions
     };
 }
-export const getHttpStream = async (url, options = {}) => {
+/** `fetch` ignores https agents, so a proxied line would download from the server's own IP. */
+const getWithAgent = async (url, { agent, headers }, redirects = 0) => {
+    const { request } = await import('https');
+    const response = await new Promise((resolve, reject) => {
+        const req = request(url, { agent, headers, method: 'GET', timeout: 60_000 }, resolve);
+        req.on('timeout', () => req.destroy(new Error('Download timeout')));
+        req.on('error', reject);
+        req.end();
+    });
+    const status = response.statusCode || 0;
+    if (status >= 300 && status < 400 && response.headers.location && redirects < 5) {
+        response.resume();
+        return getHttpStream(new URL(response.headers.location, url), { agent, headers }, redirects + 1);
+    }
+    if (status < 200 || status >= 300) {
+        response.resume();
+        throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: status, data: { url: String(url) } });
+    }
+    return response;
+};
+/** Only what goes to WhatsApp follows the line's proxy, not the URLs you send files from. */
+const usesAgent = (url) => {
+    const { protocol, hostname } = new URL(url);
+    return protocol === 'https:' && (hostname === 'whatsapp.net' || hostname.endsWith('.whatsapp.net'));
+};
+export const getHttpStream = async (url, options = {}, redirects = 0) => {
+    if (options.agent && usesAgent(url)) {
+        return getWithAgent(url, options, redirects);
+    }
     const response = await fetch(url.toString(), {
         dispatcher: options.dispatcher,
         method: 'GET',
@@ -516,6 +544,7 @@ export const downloadEncryptedContent = async (downloadUrl, { cipherKey, iv }, {
             }
         }
     });
+    fetched.on('error', err => output.destroy(err)); // a cut download fails instead of hanging
     return fetched.pipe(output, { end: true });
 };
 export function extensionForMediaMessage(message) {

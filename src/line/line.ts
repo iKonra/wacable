@@ -628,6 +628,23 @@ export class Line extends EventEmitter<LineEvents> {
     return this.sendGuard ? this.sendGuard.enqueue(this.id, run) : run();
   }
 
+  /**
+   * Downloads and decrypts the image, video, audio, sticker or document of a
+   * message, through the line's proxy. The whole file is held in memory.
+   */
+  async downloadMedia(msg: WaMessage): Promise<Buffer> {
+    const conn = this._openConn('downloadMedia');
+    return conn.downloadMedia!(msg);
+  }
+
+  /**
+   * The engine's socket, for what `Line` does not cover yet (groups, profiles,
+   * privacy…): `line.socket?.groupMetadata(jid)`. Null while disconnected, and
+   * a new object after every reconnect. Sending through it skips SendGuard, and
+   * its methods may change in a minor version.
+   */
+  get socket(): any { return this.state === 'open' ? this._conn?.raw ?? null : null; }
+
   /** Marks messages as read. */
   read(keys: MessageKey[]): Promise<void> { return this._conn ? this._conn.read(keys) : Promise.resolve(); }
 
@@ -728,7 +745,7 @@ export class Line extends EventEmitter<LineEvents> {
   }
 
   /** The live connection, if it is open and the transport implements `method`. */
-  private _openConn(method: 'updateBlock' | 'fetchBlocklist' | 'rejectCall'): Connection {
+  private _openConn(method: 'updateBlock' | 'fetchBlocklist' | 'rejectCall' | 'downloadMedia'): Connection {
     if (!this._conn || this.state !== 'open') {
       const err: LineError = new Error('The line is not connected');
       err.code = 'LINE_OFFLINE';

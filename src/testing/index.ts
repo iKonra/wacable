@@ -89,7 +89,8 @@ export class FakeUser {
   /**
    * Sends a message to the bot. Waits for the line to be open, like a phone
    * whose message is delivered once the other side is back.
-   * @param content text, or raw message content (e.g. `{ imageMessage: { caption: 'hi' } }`)
+   * @param content text, a file (`{ image: buffer, caption }`, also video, audio,
+   *   sticker, document) that `line.downloadMedia()` returns, or raw message content
    * @param opts.group write in this group instead of the private chat
    * @param opts.line which line gets it, when the bot runs several
    */
@@ -99,10 +100,12 @@ export class FakeUser {
     const conn = await this.wa.waitForOpen(line, timeout);
     const msg: WaMessage = {
       key: { remoteJid: chat, id: this.wa.nextId('IN'), fromMe: false, ...(group ? { participant: this.jid } : {}) },
-      message: typeof content === 'string' ? { conversation: content } : content,
+      message: toMessage(typeof content === 'string' ? { text: content } : content),
       messageTimestamp: Math.floor(Date.now() / 1000),
       ...(this.name ? { pushName: this.name } : {})
     };
+    const file = typeof content === 'string' ? undefined : MEDIA.map((kind) => content[kind]).find(Buffer.isBuffer);
+    if (file) this.wa.files.set(msg.key.id!, file);
     conn.emit('messages', { type: 'notify', messages: [msg] });
     return msg;
   }
@@ -163,6 +166,8 @@ export class FakeWhatsApp {
   readonly transport: Transport;
   /** @internal */
   readonly events = new EventEmitter().setMaxListeners(0);
+  /** @internal files users sent, by message id */
+  readonly files = new Map<string, Buffer>();
   /** everything the bot sent, to anyone */
   readonly sent: ReceivedMessage[] = [];
   private readonly users = new Map<string, FakeUser>();
@@ -295,6 +300,11 @@ export class FakeWhatsApp {
       requestOfflineBatch: async () => {},
       presence: async () => {},
       read: async () => {},
+      downloadMedia: async (msg: WaMessage) => {
+        const file = this.files.get(msg.key.id ?? '');
+        if (!file) throw new Error('This message has no file: send one with user.send({ image: buffer })');
+        return file;
+      },
       requestPairingCode: async () => 'FAKECODE',
       end: (reason?: Error) => drop(reason ?? new Error('Connection Closed')),
       logout: async () => { this.paired.delete(lineId); },

@@ -2,12 +2,12 @@
  * Minimal bot: pair by QR, answer "ping" with "pong", survive restarts, and
  * print live protocol metrics every minute.
  *
- *   npm install @ikonra/wacable qrcode-terminal
+ *   npm install @ikonra/wacable
  *   node examples/basic.js
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, ConnectionLog, TraceBus } from '@ikonra/wacable';
+import { LineManager, InboundJournal, SendGuard, NaturalnessChecker, ConnectionLog, TraceBus, renderQr, textOf } from '@ikonra/wacable';
 
 const data = path.join(path.dirname(fileURLToPath(import.meta.url)), '.data');
 const trace = new TraceBus();
@@ -20,20 +20,17 @@ const manager = new LineManager({
   trace
 });
 
-manager.on('qr', async (line, qr) => {
-  console.log(`[${line.id}] scan this QR with WhatsApp > Linked devices`);
-  try { (await import('qrcode-terminal')).default.generate(qr, { small: true }); } catch { console.log(qr); }
-});
+manager.on('qr', (line, qr) => console.log(`[${line.id}] scan this QR with WhatsApp > Linked devices\n${renderQr(qr)}`));
 manager.on('state', (line, state) => console.log(`[${line.id}] ${state}`));
 manager.on('close', (line, { reason, retryInMs }) => console.log(`[${line.id}] closed: ${reason}, retry in ${retryInMs} ms`));
 manager.on('warn', (line, w) => console.warn(`[${line.id}]`, w));
 
 manager.on('message', async (line, msg, { done }) => {
-  const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
   try {
-    if (text.trim().toLowerCase() === 'ping') await line.send(msg.key.remoteJid, { text: 'pong' });
+    // wait: SendGuard holds replies for 2 min after pairing and 30 s after a reconnect
+    if (textOf(msg)?.trim().toLowerCase() === 'ping') await line.reply(msg, 'pong', { wait: 180_000 });
   } catch (err) {
-    console.warn('send blocked:', err.code, err.retryInMs ?? '');
+    console.warn('not sent:', err.code ?? err.message);
   } finally {
     done(); // crosses the message out of the journal
   }

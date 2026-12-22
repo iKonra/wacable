@@ -2,7 +2,7 @@
  * Voice call test: links a line by QR, then either calls a number, plays three
  * beeps when they answer and echoes them, or answers incoming calls and echoes.
  *
- *   npm install @ikonra/wacable qrcode-terminal
+ *   npm install @ikonra/wacable
  *   node examples/call.js 5491100000000   # call this number (country code first)
  *   node examples/call.js                 # wait for calls, answer, echo
  *
@@ -11,16 +11,13 @@
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LineManager } from '@ikonra/wacable';
+import { LineManager, renderQr } from '@ikonra/wacable';
 
 const target = process.argv[2];
 const data = path.join(path.dirname(fileURLToPath(import.meta.url)), '.data');
 const manager = new LineManager({ authRoot: path.join(data, 'auth') });
 
-manager.on('qr', async (line, qr) => {
-  console.log(`[${line.id}] scan this QR with WhatsApp > Linked devices`);
-  try { (await import('qrcode-terminal')).default.generate(qr, { small: true }); } catch { console.log(qr); }
-});
+manager.on('qr', (line, qr) => console.log(`[${line.id}] scan this QR with WhatsApp > Linked devices\n${renderQr(qr)}`));
 manager.on('state', (line, state) => console.log(`[${line.id}] ${state}`));
 manager.on('close', (line, { reason, info, retryInMs }) => console.log(`[${line.id}] closed: ${reason} (${info.statusCode ?? ''} ${info.message ?? ''}), retry in ${retryInMs} ms`));
 manager.on('warn', (line, w) => console.warn(`[${line.id}] warn`, w));

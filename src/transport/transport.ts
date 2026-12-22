@@ -155,6 +155,10 @@ export interface Connection extends EventEmitter {
   presence(jid: string, type: PresenceType): Promise<void>;
   read(keys: MessageKey[]): Promise<void>;
   requestPairingCode(phone: string): Promise<string>;
+  /** downloads and decrypts the file of a message (optional) */
+  downloadMedia?(msg: WaMessage): Promise<Buffer>;
+  /** the implementation's own socket (optional; `Line.socket`) */
+  raw?: unknown;
   end(reason?: Error): void;
   logout(): Promise<void>;
   /** blocks or unblocks a user (optional: without it Line throws NOT_SUPPORTED) */

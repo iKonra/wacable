@@ -58,8 +58,9 @@ Rust → WASM is an option only for hot paths a benchmark proves worth it.
 
 1. **Trace exporters** — done: `toPrometheus()` (text exposition),
    `recordNdjson()` / `readNdjson()`. Next: OpenTelemetry, per-line labels.
-2. **`wacable/sim` — WhatsApp simulator**: a local server speaking the same
-   protocol, so bots are tested in CI without a phone:
+2. **WhatsApp simulator** — the first half is done: `@ikonra/wacable/testing`
+   replaces the transport, so bots are tested in CI without a phone. Next, a
+   local server speaking the real protocol, to cover the engine too:
    ```js
    const wa = await sim.start();
    const bot = await wa.line('5491100000000');
