@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.5.0 — unreleased
+## 0.5.0 — 2026-12-22
+
+Includes everything under 0.4.0, which was not published to npm on its own.
 
 What people use WhatsApp for in 2026, in one line each, and testable without a
 phone. Tested engine to engine and against vectors made with Baileys 7.3.0; not
@@ -27,7 +29,7 @@ yet with real phones.
 - **New in `@ikonra/wacable/testing`**: people vote, answer events, react, edit,
   delete, join and leave groups, and have usernames; `wa.postScheduled()`.
 
-## 0.4.0 — 2026-12-22
+## 0.4.0 — not published on its own
 
 - **New — try it with npx**: `npx @ikonra/wacable` links a phone (QR, or a code
   with `--phone`) and answers "ping". `npx @ikonra/wacable init <folder>`
