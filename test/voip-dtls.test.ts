@@ -43,18 +43,22 @@ describe.skipIf(!hasOpenssl)('interop with openssl s_server', () => {
     };
     req(['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-keyout', 'ec.key', '-out', 'ec.crt']);
     req(['-newkey', 'rsa:2048', '-keyout', 'rsa.key', '-out', 'rsa.crt']);
+    // s_server only has -no_ems since OpenSSL 3.1; the config option works on 3.0 too (Ubuntu 24.04)
+    fs.writeFileSync(path.join(dir, 'no-ems.cnf'), [
+      'openssl_conf = init', '[init]', 'ssl_conf = ssl', '[ssl]', 'system_default = defaults', '[defaults]', 'Options = -ExtendedMasterSecret', ''
+    ].join('\n'));
   });
   afterAll(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
 
   let nextPort = 45100 + Math.floor(Math.random() * 400);
 
-  async function roundTrip(kind: 'ec' | 'rsa', extra: string[]) {
+  async function roundTrip(kind: 'ec' | 'rsa', extra: string[], env: Record<string, string> = {}) {
     const port = nextPort++;
-    const srv: ChildProcess = spawn('openssl', ['s_server', '-dtls1_2', '-accept', `127.0.0.1:${port}`, '-cert', `${kind}.crt`, '-key', `${kind}.key`, ...extra], { cwd: dir });
+    const srv: ChildProcess = spawn('openssl', ['s_server', '-dtls1_2', '-accept', `127.0.0.1:${port}`, '-cert', `${kind}.crt`, '-key', `${kind}.key`, ...extra], { cwd: dir, env: { ...process.env, ...env } });
     let out = '';
     srv.stdout!.on('data', (d) => { out += d; });
     srv.stderr!.on('data', (d) => { out += d; });
-    await waitFor(() => /ACCEPT/.test(out), 5000);
+    await waitFor(() => /ACCEPT/.test(out), 5000).catch(() => { throw new Error(`s_server did not start:\n${out.slice(0, 1500)}`); });
     const sock = dgram.createSocket('udp4');
     const client = new DtlsClient({ send: (d) => sock.send(d, port, '127.0.0.1') });
     sock.on('message', (m) => client.handleDatagram(m));
@@ -68,7 +72,7 @@ describe.skipIf(!hasOpenssl)('interop with openssl s_server', () => {
       await waitFor(() => out.includes('hello-from-wacable'), 3000);
       srv.stdin!.write('hello-from-openssl\n');
       await waitFor(() => got.includes('hello-from-openssl'), 3000);
-      return { suite: client.cipherSuite, out };
+      return { suite: client.cipherSuite, ems: (client as any).extendedMasterSecret as boolean };
     } finally {
       client.close();
       sock.close();
@@ -81,6 +85,7 @@ describe.skipIf(!hasOpenssl)('interop with openssl s_server', () => {
   test('ECDSA server, client certificate required', async () => {
     const r = await roundTrip('ec', ['-Verify', '1']);
     assert.equal(r.suite, 0xc02b);
+    assert.equal(r.ems, true);
   }, 20_000);
 
   test('RSA server', async () => {
@@ -89,8 +94,9 @@ describe.skipIf(!hasOpenssl)('interop with openssl s_server', () => {
   }, 20_000);
 
   test('P-256 key exchange, no extended master secret', async () => {
-    const r = await roundTrip('ec', ['-groups', 'P-256', '-no_ems']);
+    const r = await roundTrip('ec', ['-groups', 'P-256'], { OPENSSL_CONF: path.join(dir, 'no-ems.cnf') });
     assert.equal(r.suite, 0xc02b);
+    assert.equal(r.ems, false);
   }, 20_000);
 
   test('AES-256-GCM suite', async () => {

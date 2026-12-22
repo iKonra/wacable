@@ -1,0 +1,352 @@
+/**
+ * A fake WhatsApp for testing bots: no phone, no QR, no network.
+ *
+ *   import { createFakeWhatsApp } from '@ikonra/wacable/testing';
+ *
+ *   const wa = createFakeWhatsApp();
+ *   const manager = new LineManager({ ...wa.options() });
+ *   manager.on('message', (line, msg) => line.reply(msg, 'pong'));
+ *   manager.add('bot');
+ *   await manager.startAll();
+ *
+ *   const ana = wa.user('5491100000001', { name: 'Ana' });
+ *   await ana.send('ping');
+ *   await ana.waitForReply('pong');
+ *
+ * It stands in for the transport, so your handlers run on the real `Line` and
+ * `LineManager`: reconnects, journal, SendGuard and acks included. It does not
+ * exercise the wire protocol or the encryption.
+ */
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { CallEvent, Connection, ConnStatus, Transport, WaMessage } from '../transport/transport';
+import { matches, textOf, waitFor, TimeoutError, type MessageMatcher, type WaitOptions } from '../line/automation';
+
+export { textOf, TimeoutError };
+export type { MessageMatcher, WaitOptions, WaMessage };
+
+const USER_SUFFIX = '@s.whatsapp.net';
+const DEFAULT_TIMEOUT = 5000;
+const MEDIA = ['image', 'video', 'audio', 'sticker', 'document'] as const;
+
+export interface FakeWhatsAppOptions {
+  /** the bot's own phone number */
+  me?: string;
+  /** start unpaired: lines emit `qr` and wait for `wa.scan()` (default false: they open at once) */
+  pairing?: boolean;
+  /** how far messages of the bot get on their own (default 'delivered'; `user.read()` marks them read) */
+  receipts?: 'none' | 'delivered' | 'read';
+}
+
+/** A message the bot sent, as the user got it. */
+export interface ReceivedMessage extends WaMessage {
+  /** exactly what the bot passed to `send()` */
+  content: Record<string, any>;
+  /** the message it quotes, when sent with `line.reply()` */
+  quoted?: WaMessage;
+}
+
+interface FakeConnection extends Connection {
+  lineId: string;
+  open(): void;
+  drop(err: Error): void;
+}
+
+const digits = (phone: string): string => {
+  const d = String(phone).replace(/[^0-9]/g, '');
+  if (!d) throw new TypeError(`invalid phone "${phone}"`);
+  return d;
+};
+
+/** What a message looks like on the receiving side, enough for `textOf()` and type checks. */
+function toMessage(content: Record<string, any>): Record<string, any> {
+  for (const kind of MEDIA) {
+    if (content[kind]) return { [`${kind}Message`]: { ...(content.caption != null ? { caption: content.caption } : {}), ...(content.fileName ? { fileName: content.fileName } : {}), ...(content.mimetype ? { mimetype: content.mimetype } : {}) } };
+  }
+  if (content.text != null) return { conversation: String(content.text) };
+  if (content.react) return { reactionMessage: content.react };
+  return content;
+}
+
+/** Someone who talks to the bot. */
+export class FakeUser {
+  /** everything the bot sent to this user (and to groups the user wrote in), oldest first */
+  readonly inbox: ReceivedMessage[] = [];
+  readonly jid: string;
+  private readonly chats = new Set<string>();
+  private cursor = 0;
+
+  constructor(private readonly wa: FakeWhatsApp, readonly phone: string, readonly name?: string) {
+    this.jid = phone + USER_SUFFIX;
+    this.chats.add(this.jid);
+  }
+
+  /** @internal */
+  receives(chat: string): boolean { return this.chats.has(chat); }
+
+  /**
+   * Sends a message to the bot. Waits for the line to be open, like a phone
+   * whose message is delivered once the other side is back.
+   * @param content text, or raw message content (e.g. `{ imageMessage: { caption: 'hi' } }`)
+   * @param opts.group write in this group instead of the private chat
+   * @param opts.line which line gets it, when the bot runs several
+   */
+  async send(content: string | Record<string, any>, { group, line, timeout = DEFAULT_TIMEOUT }: { group?: string; line?: string; timeout?: number } = {}): Promise<WaMessage> {
+    const chat = group ? (group.includes('@') ? group : `${group}@g.us`) : this.jid;
+    this.chats.add(chat);
+    const conn = await this.wa.waitForOpen(line, timeout);
+    const msg: WaMessage = {
+      key: { remoteJid: chat, id: this.wa.nextId('IN'), fromMe: false, ...(group ? { participant: this.jid } : {}) },
+      message: typeof content === 'string' ? { conversation: content } : content,
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      ...(this.name ? { pushName: this.name } : {})
+    };
+    conn.emit('messages', { type: 'notify', messages: [msg] });
+    return msg;
+  }
+
+  /**
+   * The next message from the bot that matches, in order: messages already
+   * received count, and each one is returned once.
+   */
+  waitForReply(matcher?: MessageMatcher, { timeout = DEFAULT_TIMEOUT, signal }: WaitOptions = {}): Promise<ReceivedMessage> {
+    const from = this.cursor;
+    return waitFor<ReceivedMessage>(
+      () => {
+        for (let i = this.cursor; i < this.inbox.length; i++) {
+          if (!matches(this.inbox[i]!, matcher)) continue;
+          this.cursor = i + 1;
+          return this.inbox[i];
+        }
+        return undefined;
+      },
+      (recheck) => {
+        this.wa.events.on('sent', recheck);
+        return () => this.wa.events.off('sent', recheck);
+      },
+      { timeout, ...(signal ? { signal } : {}) },
+      `a reply to ${this.name ?? this.phone}${matcher !== undefined ? ` matching ${String(matcher)}` : ''}`
+    ).catch((err) => {
+      if (err instanceof TimeoutError) {
+        const got = this.inbox.slice(from).map((m) => JSON.stringify(textOf(m) ?? Object.keys(m.content)[0]));
+        err.message += got.length ? `. The bot sent: ${got.join(', ')}` : '. The bot sent nothing';
+      }
+      throw err;
+    });
+  }
+
+  /** `send()` and then `waitForReply()`. */
+  async ask(content: string | Record<string, any>, matcher?: MessageMatcher, opts: WaitOptions & { group?: string; line?: string } = {}): Promise<ReceivedMessage> {
+    const { group, line, ...wait } = opts;
+    await this.send(content, { ...(group ? { group } : {}), ...(line ? { line } : {}) });
+    return this.waitForReply(matcher, wait);
+  }
+
+  /** Fails if the bot sends this user anything new within `ms`. */
+  async expectSilence(ms = 100): Promise<void> {
+    const got = await this.waitForReply(undefined, { timeout: ms }).catch((err) => {
+      if (err instanceof TimeoutError) return null;
+      throw err;
+    });
+    if (got) throw new Error(`Expected no reply to ${this.name ?? this.phone}, but the bot sent ${JSON.stringify(textOf(got) ?? got.content)}`);
+  }
+
+  /** Blue ticks on everything the bot sent to this user. */
+  read(): void {
+    for (const m of this.inbox) this.wa.receipt(m, 'read', this.jid);
+  }
+}
+
+export class FakeWhatsApp {
+  readonly transport: Transport;
+  /** @internal */
+  readonly events = new EventEmitter().setMaxListeners(0);
+  /** everything the bot sent, to anyone */
+  readonly sent: ReceivedMessage[] = [];
+  private readonly users = new Map<string, FakeUser>();
+  private readonly conns = new Map<string, FakeConnection>();
+  private readonly origin = new WeakMap<ReceivedMessage, string>();
+  private readonly paired = new Set<string>();
+  private readonly blocked = new Set<string>();
+  private rejections: string[] = [];
+  private seq = 0;
+  private dir: string | null = null;
+  private readonly me: string;
+
+  constructor(private readonly opts: FakeWhatsAppOptions = {}) {
+    this.me = digits(opts.me ?? '5490000000000');
+    this.transport = {
+      name: 'fake-whatsapp',
+      simulated: true,
+      bundledVersion: null,
+      createCreds: () => ({ noiseKey: {}, signedIdentityKey: {}, registrationId: ++this.seq }),
+      connect: async ({ lineId }) => this.connect(lineId)
+    };
+  }
+
+  /** Options for `new LineManager({ ...wa.options() })`: the fake transport and a temporary session folder. */
+  options(): { transport: Transport; authRoot: string } {
+    this.dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'wacable-test-'));
+    return { transport: this.transport, authRoot: this.dir };
+  }
+
+  /** Someone who can write to the bot. The same phone gives the same user. */
+  user(phone: string, { name }: { name?: string } = {}): FakeUser {
+    const id = digits(phone);
+    let user = this.users.get(id);
+    if (!user) this.users.set(id, (user = new FakeUser(this, id, name)));
+    return user;
+  }
+
+  /** With `pairing: true`: scans the QR a line is showing. */
+  async scan(line?: string, { timeout = DEFAULT_TIMEOUT }: { timeout?: number } = {}): Promise<void> {
+    const conn = await this.waitForConn(line, 'connecting', timeout);
+    this.paired.add(conn.lineId);
+    conn.open();
+  }
+
+  /**
+   * Drops the connection as WhatsApp would, to test what your bot does next.
+   * @param statusCode e.g. 401 logged out, 403 banned, 440 replaced, 515 restart; default: a network drop
+   */
+  disconnect(statusCode?: number, { line }: { line?: string } = {}): void {
+    const conn = this.pick(line, (c) => c.status() !== 'closed');
+    if (!conn) throw new Error('disconnect: no connected line');
+    const err = new Error(statusCode ? `Closed by the server (${statusCode})` : 'Connection Closed');
+    conn.drop(statusCode ? Object.assign(err, { output: { statusCode } }) : err);
+  }
+
+  /** The server rejects the next message of the bot with this error code (e.g. '463'). */
+  rejectNext(code = '463'): void { this.rejections.push(code); }
+
+  /** An incoming call offer (the `call` event). */
+  async call(from: FakeUser, { video = false, line }: { video?: boolean; line?: string } = {}): Promise<void> {
+    const conn = await this.waitForOpen(line);
+    conn.emit('call', { id: this.nextId('CALL'), from: from.jid, chatId: from.jid, status: 'offer', isVideo: video, isGroup: false, offline: false, at: Date.now() } satisfies CallEvent);
+  }
+
+  /** Closes every connection and deletes the temporary session folder. */
+  close(): void {
+    for (const conn of this.conns.values()) conn.removeAllListeners();
+    this.conns.clear();
+    if (this.dir) fs.rmSync(this.dir, { recursive: true, force: true });
+    this.dir = null;
+  }
+
+  // ---- used by FakeUser ----
+
+  /** @internal */
+  nextId(prefix: string): string { return `${prefix}${++this.seq}`; }
+
+  /** @internal */
+  waitForOpen(line?: string, timeout = DEFAULT_TIMEOUT): Promise<FakeConnection> { return this.waitForConn(line, 'open', timeout); }
+
+  /** @internal */
+  receipt(msg: ReceivedMessage, status: 'delivered' | 'read', participant: string): void {
+    const conn = this.conns.get(this.origin.get(msg) ?? '');
+    const group = msg.key.remoteJid?.endsWith('@g.us');
+    conn?.emit('receipt', { id: msg.key.id, remoteJid: msg.key.remoteJid, status, ...(group ? { participant } : {}) });
+  }
+
+  // ---- the fake server ----
+
+  private pick(line: string | undefined, ok: (c: FakeConnection) => boolean): FakeConnection | undefined {
+    if (line !== undefined) {
+      const conn = this.conns.get(line);
+      return conn && ok(conn) ? conn : undefined;
+    }
+    if (this.conns.size > 1) throw new Error(`The bot has several lines (${[...this.conns.keys()].join(', ')}): say which one with { line }`);
+    return [...this.conns.values()].find(ok);
+  }
+
+  private waitForConn(line: string | undefined, status: ConnStatus, timeout: number): Promise<FakeConnection> {
+    return waitFor<FakeConnection>(
+      () => this.pick(line, (c) => c.status() === status),
+      (recheck) => {
+        this.events.on('conn', recheck);
+        return () => this.events.off('conn', recheck);
+      },
+      { timeout },
+      `line ${line ?? ''} to be ${status}`.replace('  ', ' ')
+    );
+  }
+
+  private connect(lineId: string): FakeConnection {
+    const conn = new EventEmitter() as FakeConnection;
+    let status: ConnStatus = 'connecting';
+    const drop = (err: Error) => {
+      if (status === 'closed') return;
+      status = 'closed';
+      conn.emit('close', err);
+      this.events.emit('conn');
+    };
+    const open = () => {
+      if (status !== 'connecting') return;
+      status = 'open';
+      conn.emit('open', { me: { id: `${this.me}:1${USER_SUFFIX}`, name: 'bot' } });
+      this.events.emit('conn');
+    };
+    Object.assign(conn, {
+      lineId, open, drop,
+      status: () => status,
+      ping: async () => {},
+      requestOfflineBatch: async () => {},
+      presence: async () => {},
+      read: async () => {},
+      requestPairingCode: async () => 'FAKECODE',
+      end: (reason?: Error) => drop(reason ?? new Error('Connection Closed')),
+      logout: async () => { this.paired.delete(lineId); },
+      updateBlock: async (jid: string, action: 'block' | 'unblock') => {
+        if (action === 'block') this.blocked.add(jid); else this.blocked.delete(jid);
+        conn.emit('blocklist', { jids: [jid], type: action === 'block' ? 'add' : 'remove' });
+      },
+      fetchBlocklist: async () => [...this.blocked],
+      rejectCall: async () => {},
+      send: async (jid: string, content: Record<string, any>, opts?: Record<string, any>) => this.deliver(conn, jid, content, opts)
+    } satisfies Partial<FakeConnection>);
+    this.conns.set(lineId, conn);
+    // after the line has attached its listeners
+    setImmediate(() => {
+      if (status !== 'connecting') return;
+      if (this.opts.pairing && !this.paired.has(lineId)) {
+        conn.emit('qr', `fake-qr-${lineId}`);
+        this.events.emit('conn');
+      } else open();
+    });
+    return conn;
+  }
+
+  private deliver(conn: FakeConnection, jid: string, content: Record<string, any>, opts?: Record<string, any>): WaMessage {
+    const msg: ReceivedMessage = {
+      key: { remoteJid: jid, id: this.nextId('OUT'), fromMe: true },
+      message: toMessage(content),
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      content,
+      ...(opts?.quoted ? { quoted: opts.quoted } : {})
+    };
+    const error = this.rejections.shift();
+    setImmediate(() => {
+      conn.emit('ack', { id: msg.key.id, ...(error ? { error } : {}) });
+      if (error) return;
+      this.origin.set(msg, conn.lineId);
+      this.sent.push(msg);
+      if (!jid.endsWith('@g.us')) this.user(jid.split('@')[0]!);
+      for (const user of this.users.values()) {
+        if (!user.receives(jid)) continue;
+        user.inbox.push(msg);
+        const level = this.opts.receipts ?? 'delivered';
+        if (level !== 'none') this.receipt(msg, 'delivered', user.jid);
+        if (level === 'read') this.receipt(msg, 'read', user.jid);
+      }
+      this.events.emit('sent');
+    });
+    return msg;
+  }
+}
+
+/** A fake WhatsApp for one test (or one test file). */
+export function createFakeWhatsApp(opts: FakeWhatsAppOptions = {}): FakeWhatsApp {
+  return new FakeWhatsApp(opts);
+}

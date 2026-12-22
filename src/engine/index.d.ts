@@ -4,7 +4,6 @@ export * from './Utils/index.js';
 export * from './Types/index.js';
 export * from './Defaults/index.js';
 export * from './WABinary/index.js';
-export * from './WAM/index.js';
 export * from './WAUSync/index.js';
 export type WASocket = ReturnType<typeof makeWASocket>;
 export { makeWASocket };

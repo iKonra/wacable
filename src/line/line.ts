@@ -35,7 +35,7 @@ import { identityForPhone } from '../identity/fingerprint';
 import { createProxyAgent, proxyLabel } from '../net/proxy-agent';
 import { MessageStore } from '../store/message-store';
 import { NaturalnessError, type NaturalnessChecker } from '../send/naturalness';
-import type { SendGuard, SendCheckContext } from '../send/send-guard';
+import { SendBlockedError, type SendGuard, type SendCheckContext } from '../send/send-guard';
 import { GuardStore, GUARD_FILE } from '../send/guard-store';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
@@ -119,6 +119,12 @@ export interface SendOptions {
   force?: boolean;
   /** show typing/recording before sending (default true) */
   typing?: boolean;
+  /**
+   * When SendGuard blocks with a `retryInMs` (warm-up, rate, pacing), wait for
+   * it and try again instead of throwing, for up to this many ms in total.
+   * `true` waits as long as it takes. Default: throw at once.
+   */
+  wait?: number | boolean;
   /** extra SendGuard context (solo, dailyBonus, lastDirection…) */
   guard?: Partial<SendCheckContext>;
   /** passed to the transport as is */
@@ -166,6 +172,15 @@ export interface LineEvents {
 }
 
 type LineError = Error & { code?: string };
+
+/**
+ * Turns a rejected listener into a `HANDLER_FAILED` warning. With nobody
+ * listening to `warn` it stays an uncaught error: failures are never silent.
+ */
+export function reportHandlerFailure(emitter: EventEmitter<any>, error: Error, event: string, warn: (w: { code: string; event: string; error: Error }) => void): void {
+  if (event === 'warn' || emitter.listenerCount('warn') === 0) process.nextTick(() => { throw error; });
+  else warn({ code: 'HANDLER_FAILED', event, error });
+}
 
 export class Line extends EventEmitter<LineEvents> {
   id: string;
@@ -218,7 +233,7 @@ export class Line extends EventEmitter<LineEvents> {
     versionStore = null, connLog = null, journal = null, sendGuard = null, persistSendGuard = true, naturalness = null, trace = null,
     clearAuthOnLogout = true, replayMinAgeMs = 30000, rejectCalls = false, calls = {}
   }: LineOptions) {
-    super();
+    super({ captureRejections: true });
     if (!id) throw new TypeError('Line: id is required');
     if (!authDir) throw new TypeError('Line: authDir is required');
     this.id = String(id);
@@ -243,6 +258,13 @@ export class Line extends EventEmitter<LineEvents> {
       this._guardStore = new GuardStore({ file: path.join(authDir, GUARD_FILE), lineId: this.id, guard: sendGuard, logger });
       this._guardStore.load();
     }
+  }
+
+  /** An async listener rejected: report it instead of taking the process (and every other line) down. */
+  override [EventEmitter.captureRejectionSymbol](error: Error, name: unknown, ..._args: any[]): void {
+    const event = String(name);
+    this.logger.error({ err: error, lineId: this.id, event }, 'an event listener failed');
+    reportHandlerFailure(this, error, event, (w) => this.emit('warn', w));
   }
 
   // ---- metadata kept next to the session (linkedAt, phone) ----
@@ -539,9 +561,30 @@ export class Line extends EventEmitter<LineEvents> {
   /**
    * Sends a message through the guards.
    * @param chat phone number or JID
-   * @param content transport message content, e.g. { text: 'hi' }
+   * @param content a text, or transport message content, e.g. { text: 'hi' }
    */
-  async send(chat: string, content: Record<string, any>, { force = false, typing = true, guard = {}, sendOptions }: SendOptions = {}): Promise<WaMessage | undefined> {
+  async send(chat: string, content: string | Record<string, any>, { wait = false, ...opts }: SendOptions = {}): Promise<WaMessage | undefined> {
+    const body = typeof content === 'string' ? { text: content } : content;
+    const deadline = wait === true ? Infinity : Date.now() + (wait || 0);
+    for (;;) {
+      try {
+        return await this._send(chat, body, opts);
+      } catch (err) {
+        const retryInMs = err instanceof SendBlockedError ? err.retryInMs : undefined;
+        if (!retryInMs || Date.now() + retryInMs > deadline) throw err;
+        await new Promise<void>((r) => setTimeout(r, retryInMs));
+      }
+    }
+  }
+
+  /** Answers a message, quoting it, in the chat it came from. */
+  async reply(msg: WaMessage, content: string | Record<string, any>, opts: SendOptions = {}): Promise<WaMessage | undefined> {
+    const chat = msg?.key?.remoteJid;
+    if (!chat) throw new TypeError('reply: the message has no key.remoteJid');
+    return this.send(chat, content, { ...opts, sendOptions: { quoted: msg, ...opts.sendOptions } });
+  }
+
+  private async _send(chat: string, content: Record<string, any>, { force = false, typing = true, guard = {}, sendOptions }: Omit<SendOptions, 'wait'>): Promise<WaMessage | undefined> {
     if (!this._conn || this.state !== 'open') {
       const err: LineError = new Error('The line is not connected');
       err.code = 'LINE_OFFLINE';
@@ -566,7 +609,7 @@ export class Line extends EventEmitter<LineEvents> {
       if (typing) {
         const ms = this.sendGuard ? this.sendGuard.typingDurationMs(kind, text) : 1200;
         await conn.presence(jid, kind === 'audio' ? 'recording' : 'composing').catch(() => {});
-        await sleep(ms);
+        if (!this.transport.simulated) await sleep(ms);
         await conn.presence(jid, 'paused').catch(() => {});
       }
       const msg = await conn.send(jid, content, sendOptions);

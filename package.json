@@ -1,7 +1,7 @@
 {
   "name": "@ikonra/wacable",
   "version": "0.3.5",
-  "description": "WhatsApp Web client for Node.js with its own protocol engine and Signal encryption (MIT, TypeScript): crash-safe sessions, smart reconnects, multi-line management, inbound journal, human-paced sending and protocol-level tracing.",
+  "description": "WhatsApp Web client for Node.js, built for bots in production: try it with npx, test your bot without a phone, keep sessions through crashes and restarts. TypeScript, no browser, 2 runtime dependencies.",
   "license": "MIT",
   "author": "conrado denapoli",
   "repository": {
@@ -16,6 +16,9 @@
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "wacable": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "import": {
@@ -25,6 +28,16 @@
       "require": {
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
+      }
+    },
+    "./testing": {
+      "import": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      },
+      "require": {
+        "types": "./dist/testing.d.cts",
+        "default": "./dist/testing.cjs"
       }
     },
     "./package.json": "./package.json"
@@ -51,7 +64,8 @@
     "typecheck": "tsc -p . && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check": "npm run typecheck && npm test && npm run build",
+    "test:package": "node scripts/test-package.mjs",
+    "check": "npm run typecheck && npm test && npm run build && npm run test:package",
     "prepublishOnly": "npm run check",
     "test:live": "vitest run --config vitest.live.config.ts"
   },
@@ -63,15 +77,18 @@
     "whatsapp-client",
     "multi-device",
     "baileys",
+    "baileys-alternative",
     "signal-protocol",
     "chatbot",
     "bot",
+    "bot-testing",
+    "mock",
     "automation",
     "reconnect",
     "session",
     "observability",
     "prometheus",
-    "testing",
+    "cli",
     "typescript"
   ],
   "peerDependencies": {
@@ -117,8 +134,10 @@
   "devDependencies": {
     "@noble/curves": "^2.5.0",
     "@types/node": "^22.20.8",
+    "@types/qrcode": "^1.5.6",
     "@types/ws": "^8.18.2",
     "libsignal": "^6.0.1",
+    "qrcode": "^1.5.4",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^4.1.12",

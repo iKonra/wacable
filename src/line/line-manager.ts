@@ -14,7 +14,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Line, defaultTransport, type LineEvents, type LineInfo, type LineOptions } from './line';
+import { Line, defaultTransport, reportHandlerFailure, type LineEvents, type LineInfo, type LineOptions } from './line';
 import { hasSession } from '../auth/file-auth-state';
 import { VersionStore } from '../core/version';
 import type { ConnectionLog } from '../telemetry/conn-log';
@@ -65,11 +65,12 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
   lines = new Map<string, Line>();
 
   constructor({ transport, authRoot, versionStore, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null, logger, lineDefaults = {} }: LineManagerOptions) {
-    super();
+    super({ captureRejections: true });
     if (!authRoot) throw new TypeError('LineManager: authRoot is required');
     this.transport = transport ?? defaultTransport();
     this.authRoot = authRoot;
     this.versionStore = versionStore !== undefined ? versionStore
+      : this.transport.simulated ? null
       : new VersionStore({ file: path.join(authRoot, '.wa-version.json'), bundled: this.transport.bundledVersion });
     this.connLog = connLog;
     this.journal = journal;
@@ -82,6 +83,14 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
     this.trace = trace;
     this.logger = logger;
     this.lineDefaults = lineDefaults;
+  }
+
+  /** An async listener rejected: report it instead of taking every line down. */
+  override [EventEmitter.captureRejectionSymbol](error: Error, name: unknown, ...args: any[]): void {
+    const event = String(name);
+    const line = args[0] as Line;
+    this.logger?.error({ err: error, lineId: line?.id, event }, 'an event listener failed');
+    reportHandlerFailure(this, error, event, (w) => this.emit('warn', line, w));
   }
 
   /** Line ids with a saved session in authRoot. */
@@ -114,7 +123,15 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
       id
     });
     for (const ev of FORWARDED) {
-      (line as EventEmitter).on(ev, (...args: unknown[]) => (this as EventEmitter).emit(ev, line, ...args));
+      (line as EventEmitter).on(ev, (...args: unknown[]) => {
+        const warning = args[0] as { code?: string; error?: Error } | undefined;
+        // a listener set on the line failed and nobody hears the manager's warnings either
+        if (ev === 'warn' && warning?.code === 'HANDLER_FAILED' && line.listenerCount('warn') === 1 && this.listenerCount('warn') === 0) {
+          process.nextTick(() => { throw warning.error; });
+          return;
+        }
+        (this as EventEmitter).emit(ev, line, ...args);
+      });
     }
     this.lines.set(id, line);
     return line;

@@ -7,7 +7,8 @@ import * as version from './core/version';
 import * as fingerprint from './identity/fingerprint';
 
 // lines
-export * from './line/line';
+export { Line, defaultTransport, kindOf } from './line/line';
+export type { LineOptions, LineEvents, LineInfo, LineState, SendOptions, CallOptions, MessageContext, ContentKind } from './line/line';
 export type { VoiceCall, VoiceCallState } from './voip/calls';
 export type { AudioCodec } from './voip/codec';
 export * from './line/line-manager';
@@ -28,6 +29,7 @@ export { createNativeTransport, type NativeTransportOptions } from './transport/
 export * from './trace/bus';
 export * from './trace/exporters';
 export { WacableError, type WacableErrorOptions } from './util/errors';
+export { renderQr, qrMatrix } from './util/qr';
 export { createLogger, type LogLevel } from './util/logger';
 export type { Logger, LogFn } from './util/logger';
 

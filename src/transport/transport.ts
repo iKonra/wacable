@@ -180,6 +180,8 @@ export interface Transport {
   createCreds(): Record<string, any>;
   /** post-process a stored key */
   reviveKey?(type: string, value: any): any;
+  /** a test double: lines skip the artificial "typing…" pauses and the version lookup */
+  simulated?: boolean;
   /** compact codec for message content (used by the journal) */
   protoCodec?: ProtoCodec | null;
   connect(opts: ConnectOptions): Promise<Connection>;
