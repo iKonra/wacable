@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.3.x   | yes       |
-| < 0.3   | no        |
+| 0.4.x   | yes       |
+| < 0.4   | no        |
 
 Fixes land on the latest minor release. Upgrade before you report something
 you found on an older version.

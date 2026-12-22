@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-22
 
 - **New — try it with npx**: `npx @ikonra/wacable` links a phone (QR, or a code
   with `--phone`) and answers "ping". `npx @ikonra/wacable init <folder>`
