@@ -5,7 +5,7 @@
  * has no way to ask for them again: what a line can list is what it received
  * while it was running.
  */
-import type { WaMessage } from '../transport/transport';
+import { timestampMs, type WaMessage } from '../transport/transport';
 import { contentOf, textOf } from './automation';
 
 export const STATUS_JID = 'status@broadcast';
@@ -41,11 +41,6 @@ export interface StatusDeleted { id: string; from: string }
 
 const user = (jid: string): string => jid.split('@')[0]!.split(':')[0]!;
 
-function timestampMs(t: WaMessage['messageTimestamp']): number {
-  const s = Number(t && typeof t === 'object' ? t.toNumber() : t);
-  return s > 0 ? s * 1000 : Date.now();
-}
-
 const authorOf = (msg: WaMessage): string => msg.key.participant || (msg.participant as string | undefined) || '';
 
 /** Reads a `status@broadcast` message; null when it is not a post (a key, a reaction…). */
@@ -59,7 +54,7 @@ export function toStatus(msg: WaMessage): StatusUpdate | null {
   if (!kind) return null;
   const pn = [from, msg.key.participantAlt, msg.key.remoteJidAlt].find((j) => j?.endsWith('@s.whatsapp.net'));
   const text = textOf(msg);
-  const postedAt = timestampMs(msg.messageTimestamp);
+  const postedAt = timestampMs(msg.messageTimestamp) || Date.now();
   return {
     id, from,
     ...(pn ? { phone: user(pn) } : {}),

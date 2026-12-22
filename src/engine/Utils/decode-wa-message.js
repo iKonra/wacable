@@ -194,7 +194,9 @@ export function decodeMessageNode(stanza, meId, meLid) {
         category: stanza.attrs.category,
         messageTimestamp: +stanza.attrs.t,
         pushName: pushname,
-        broadcast: isJidBroadcast(from)
+        broadcast: isJidBroadcast(from),
+        // sent while this device was disconnected
+        ...(stanza.attrs.offline != null ? { offline: true } : {})
     };
     if (key.fromMe) {
         fullMessage.status = proto.WebMessageInfo.Status.SERVER_ACK;

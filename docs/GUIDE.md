@@ -61,7 +61,7 @@ import { LineManager, renderQr, textOf } from '@ikonra/wacable';
 
 manager.on('qr', (line, qr) => console.log(renderQr(qr)));   // no extra package
 
-manager.on('message', async (line, msg, { done, replay }) => {
+manager.on('message', async (line, msg, { done, replay, offline }) => {
   const text = textOf(msg);                    // text, caption, button or list reply
   if (msg.message?.imageMessage) {
     const image = await line.downloadMedia(msg); // Buffer; also video, audio, sticker, document
@@ -74,6 +74,14 @@ manager.on('message', async (line, msg, { done, replay }) => {
 
 `message` fires for private chats and groups; `msg.key.remoteJid` ends in
 `@g.us` for groups. Contacts' [statuses](#statuses) have an event of their own.
+
+**Messages sent while the line was down** arrive when it reconnects, with
+`offline: true` (`msg.messageTimestamp` says when they were sent, in seconds).
+Each message is handed over once, even if WhatsApp delivers it again after a
+drop. Those older than `offlineMaxAgeMs` (a line option, default 24 h; `0` for
+none, `Infinity` for all) are not: you get one `OFFLINE_SKIPPED` warning with
+the `count` and `oldestAt`. With SendGuard, answers have to wait 30 s after a
+reconnect, so pass `wait: true` or they throw `LINE_WARMUP`.
 
 **A listener that fails does not take the process down.** If an async listener
 rejects, you get a `warn` event with `code: 'HANDLER_FAILED'`, the `event` and
@@ -179,7 +187,7 @@ test('answers with the menu', async () => {
 
 | Call | What it does |
 |---|---|
-| `user.send(content, { group, line })` | writes to the bot; waits for the line if it is reconnecting. `{ image: buffer, caption }` sends a file |
+| `user.send(content, { group, line })` | writes to the bot; if the line is down it is delivered on reconnecting, marked `offline`. `{ image: buffer, caption }` sends a file |
 | `user.waitForReply(match)` | the next message from the bot that matches; the error lists what it did send |
 | `user.ask(content, match)` | both |
 | `user.expectSilence(ms)` | fails if the bot answers |

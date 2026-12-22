@@ -84,6 +84,7 @@ lo único falso es la conexión con WhatsApp.
 |---|---|
 | **Cortes** | Clasifica cada cierre: reintenta con espera creciente, aguarda un bloqueo temporal o frena del todo. Ante un 401 prueba un inicio de sesión más antes de borrar la sesión. |
 | **Caídas** | Las credenciales se escriben de forma atómica y con copia. Con `InboundJournal`, los mensajes están en disco antes de que corra tu código, y los que quedaron a medias se repiten al reiniciar. |
+| **Mensajes durante un corte** | Le llegan a tu bot al reconectar, una sola vez y marcados `offline`; los de más de 24 h (configurable) solo se cuentan. |
 | **Conexiones mudas** | Detecta y reemplaza una conexión que sigue abierta pero dejó de confirmar mensajes. |
 | **Límites de envío** | Con `SendGuard`: solo respuestas, pausa entre mensajes, topes diarios, sin difusiones. Baja el riesgo de denuncias y bloqueos; no lo elimina. |
 | **Varios números** | Un proceso, un `LineManager`, una carpeta de sesión y un proxy opcional por línea. |

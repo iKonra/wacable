@@ -373,7 +373,7 @@ export class SendGuard {
   recordIncoming(lineId: string, chat: string, now = Date.now()): void {
     const s = this._state(lineId);
     s.unanswered.delete(chat);
-    s.lastIn.set(chat, now);
+    s.lastIn.set(chat, Math.max(now, s.lastIn.get(chat) || 0)); // offline messages come late
   }
 
   /** The server rejected a send (ack with an error code). */

@@ -28,10 +28,19 @@ export interface WaMessage {
   message?: Record<string, any> | null;
   pushName?: string | null;
   messageTimestamp?: number | { toNumber(): number } | string | null;
+  /** it was sent while this device was disconnected, and delivered on reconnecting */
+  offline?: boolean;
   [extra: string]: unknown;
 }
 
+/** Seconds, a protobuf Long or a numeric string, to ms since epoch; 0 when missing. */
+export function timestampMs(t: WaMessage['messageTimestamp']): number {
+  const s = Number(t && typeof t === 'object' ? t.toNumber() : t);
+  return s > 0 ? s * 1000 : 0;
+}
+
 export interface MessagesUpsert {
+  /** `notify`: just sent. `append`: anything else (own messages, notices, and messages marked `offline`) */
   type: 'notify' | 'append';
   messages: WaMessage[];
 }

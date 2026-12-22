@@ -8,7 +8,7 @@
  *   'qr'         (qr)
  *   'open'       ({ me, linkedNow })
  *   'close'      ({ reason, info, retryInMs })
- *   'message'    (msg, { done(part?), replay })   incoming message (journaled if a journal is set)
+ *   'message'    (msg, { done(part?), replay, offline })   incoming message (journaled if a journal is set)
  *   'messages'   (upsert)                          raw upsert from the transport
  *   'statusPosted'  (StatusUpdate)                 a contact posted a status
  *   'statusDeleted' ({ id, from })                 a contact deleted one
@@ -41,7 +41,7 @@ import { SendBlockedError, type GuardedAction, type SendGuard, type SendCheckCon
 import { GuardStore, GUARD_FILE } from '../send/guard-store';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
-import { assertTransport, toJid, type BlocklistUpdate, type CallEvent, type Connection, type CreatedGroup, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type StatusStyle, type Transport, type WaMessage } from '../transport/transport';
+import { assertTransport, timestampMs, toJid, type BlocklistUpdate, type CallEvent, type Connection, type CreatedGroup, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type StatusStyle, type Transport, type WaMessage } from '../transport/transport';
 import { AckTracker, Chat, matches, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { STATUS_JID, STATUS_TTL_MS, StatusStore, toStatus, toStatusDeleted, type StatusDeleted, type StatusUpdate } from './statuses';
 import { noopLogger, type Logger } from '../util/logger';
@@ -97,6 +97,13 @@ export interface LineOptions {
   trace?: TraceBus | null;
   /** delete the session after a CONFIRMED logout (default true) */
   clearAuthOnLogout?: boolean;
+  /**
+   * Messages sent while the line was disconnected reach `message` when it is
+   * back, with `offline: true` in the context, unless they are older than this
+   * (default 24 h; 0 for none, Infinity for all). The skipped ones are counted
+   * in an `OFFLINE_SKIPPED` warning.
+   */
+  offlineMaxAgeMs?: number;
   /** journal entries younger than this are left to the live flow (default 30 s) */
   replayMinAgeMs?: number;
   /**
@@ -151,7 +158,14 @@ export interface CreateGroupOptions {
   wait?: number | boolean;
 }
 
-export interface MessageContext { replay: boolean; done: (part?: string) => void }
+export interface MessageContext {
+  /** it comes from the journal: an earlier attempt did not finish */
+  replay: boolean;
+  /** it was sent while the line was disconnected; `msg.messageTimestamp` says when */
+  offline: boolean;
+  /** finished with it: it leaves the journal */
+  done: (part?: string) => void;
+}
 
 export interface LineInfo {
   id: string;
@@ -200,6 +214,8 @@ type OptionalMethod = 'updateBlock' | 'fetchBlocklist' | 'rejectCall' | 'downloa
 
 /** WhatsApp's limit for a group name. */
 const MAX_SUBJECT = 100;
+/** How many handled messages are remembered, not to hand one over twice. */
+const MAX_SEEN = 5000;
 const STATUS_CONTENT = ['text', 'image', 'video', 'audio'] as const;
 
 /**
@@ -226,6 +242,7 @@ export class Line extends EventEmitter<LineEvents> {
   trace: TraceBus | null;
   clearAuthOnLogout: boolean;
   replayMinAgeMs: number;
+  offlineMaxAgeMs: number;
   rejectCalls: LineOptions['rejectCalls'];
   callOptions: CallOptions;
   private _calls: CallController | null = null;
@@ -257,13 +274,16 @@ export class Line extends EventEmitter<LineEvents> {
   private _guardStore: GuardStore | null = null;
   private _restriction: RestrictionUpdate | null = null;
   private _statuses = new StatusStore();
+  /** messages already handed over: a drop before our receipt got out makes WhatsApp deliver them again */
+  private _seen = new Set<string>();
+  private _skipped = { count: 0, oldestAt: 0, timer: null as NodeJS.Timeout | null };
   /** who can see each status this line posted: deleting it needs the same list */
   private _audiences = new Map<string, { to: string[]; at: number }>();
 
   constructor({
     id, transport, authDir, phone = null, proxy = null, logger = noopLogger,
     versionStore = null, connLog = null, journal = null, sendGuard = null, persistSendGuard = true, naturalness = null, trace = null,
-    clearAuthOnLogout = true, replayMinAgeMs = 30000, rejectCalls = false, calls = {}
+    clearAuthOnLogout = true, replayMinAgeMs = 30000, offlineMaxAgeMs = 24 * 60 * 60 * 1000, rejectCalls = false, calls = {}
   }: LineOptions) {
     super({ captureRejections: true });
     if (!id) throw new TypeError('Line: id is required');
@@ -282,6 +302,7 @@ export class Line extends EventEmitter<LineEvents> {
     this.trace = trace;
     this.clearAuthOnLogout = clearAuthOnLogout;
     this.replayMinAgeMs = replayMinAgeMs;
+    this.offlineMaxAgeMs = offlineMaxAgeMs;
     this.rejectCalls = rejectCalls;
     this.callOptions = calls;
     this._stable = new StableTimer({ onStable: () => { this.attempts = 0; } });
@@ -571,13 +592,40 @@ export class Line extends EventEmitter<LineEvents> {
         }
         continue;
       }
-      if (!live) continue;
-      if (this.sendGuard) this.sendGuard.recordIncoming(this.id, chat);
+      const offline = !live && !!msg.offline && !!msg.message;
+      if (!live && !offline) continue;
+      if (msg.message && !this._firstTime(msg)) continue;
+      const sentAt = timestampMs(msg.messageTimestamp) || Date.now();
+      if (this.sendGuard) this.sendGuard.recordIncoming(this.id, chat, offline ? sentAt : Date.now());
       this._guardStore?.touch();
       if (this.naturalness) this.naturalness.recordIncoming(this.id, chat);
+      if (offline && Date.now() - sentAt >= this.offlineMaxAgeMs) { this._noteSkipped(sentAt); continue; }
       if (this.journal) this.journal.add(this.id, msg);
-      this.emit('message', msg, { replay: false, done: (part) => this.journal && this.journal.done(this.id, msg.key.id, part) });
+      this.emit('message', msg, { replay: false, offline, done: (part) => this.journal && this.journal.done(this.id, msg.key.id, part) });
     }
+  }
+
+  private _firstTime(msg: WaMessage): boolean {
+    if (!msg.key.id) return true;
+    const k = `${msg.key.remoteJid}|${msg.key.participant || ''}|${msg.key.id}`;
+    if (this._seen.has(k)) return false;
+    if (this._seen.size >= MAX_SEEN) this._seen.delete(this._seen.values().next().value as string);
+    this._seen.add(k);
+    return true;
+  }
+
+  /** They arrive one by one: a single warning when they stop coming. */
+  private _noteSkipped(sentAt: number): void {
+    const s = this._skipped;
+    s.count++;
+    s.oldestAt = s.oldestAt ? Math.min(s.oldestAt, sentAt) : sentAt;
+    if (s.timer) clearTimeout(s.timer);
+    s.timer = setTimeout(() => {
+      const { count, oldestAt } = s;
+      this._skipped = { count: 0, oldestAt: 0, timer: null };
+      this.emit('warn', { code: 'OFFLINE_SKIPPED', count, oldestAt });
+    }, 1000);
+    s.timer.unref?.();
   }
 
   /** Statuses are not messages to the bot: answering them as such would post to everybody. */
@@ -606,7 +654,8 @@ export class Line extends EventEmitter<LineEvents> {
       const msg = journal.toMessage(entry);
       // statuses were journaled as messages up to 0.3.5
       if (!msg || msg.key.remoteJid === STATUS_JID) { journal.discard(entry); continue; }
-      this.emit('message', msg, { replay: true, done: (part) => journal.done(this.id, entry.key.id, part) });
+      this._firstTime(msg);
+      this.emit('message', msg, { replay: true, offline: false, done: (part) => journal.done(this.id, entry.key.id, part) });
     }
   }
 
@@ -943,17 +992,18 @@ export class Line extends EventEmitter<LineEvents> {
   }
 
   /**
-   * Next incoming live message that matches: text contains a string, matches
+   * Next incoming message that matches (one sent while the line was reconnecting counts): text contains a string, matches
    * a RegExp, or satisfies a predicate. `chat` narrows it to one conversation.
    */
   waitForMessage(matcher?: MessageMatcher, { chat, ...opts }: WaitOptions & { chat?: string } = {}): Promise<WaMessage> {
     const jid = chat ? toJid(chat) : undefined;
     let found: WaMessage | undefined;
+    const since = Math.floor(Date.now() / 1000) * 1000; // timestamps have no ms
     return waitFor<WaMessage>(
       () => found,
       (recheck) => {
         const listener = (msg: WaMessage, ctx: MessageContext) => {
-          if (found || ctx.replay) return;
+          if (found || ctx.replay || (ctx.offline && timestampMs(msg.messageTimestamp) < since)) return;
           if (jid && msg.key.remoteJid !== jid && msg.key.remoteJidAlt !== jid) return;
           if (!matches(msg, matcher)) return;
           found = msg;

@@ -93,8 +93,8 @@ export class FakeUser {
   joins(chat: string): void { this.chats.add(chat); }
 
   /**
-   * Sends a message to the bot. Waits for the line to be open, like a phone
-   * whose message is delivered once the other side is back.
+   * Sends a message to the bot. If the line is down it is delivered once it is
+   * back, marked as offline, as WhatsApp does.
    * @param content text, a file (`{ image: buffer, caption }`, also video, audio,
    *   sticker, document) that `line.downloadMedia()` returns, or raw message content
    * @param opts.group write in this group instead of the private chat
@@ -120,16 +120,19 @@ export class FakeUser {
   sawStatus(status: WaMessage): boolean { return this.wa.reads.some((k) => k.remoteJid === STATUS_JID && k.id === status.key.id); }
 
   private async deliver(chat: string, content: string | Record<string, any>, { line, timeout, inGroup }: { line?: string; timeout: number; inGroup: boolean }): Promise<WaMessage> {
+    const sentAt = Date.now();
+    const offline = !this.wa.isOpen(line);
     const conn = await this.wa.waitForOpen(line, timeout);
     const msg: WaMessage = {
       key: { remoteJid: chat, id: this.wa.nextId('IN'), fromMe: false, ...(inGroup ? { participant: this.jid } : {}) },
       message: toMessage(typeof content === 'string' ? { text: content } : content),
-      messageTimestamp: Math.floor(Date.now() / 1000),
+      messageTimestamp: Math.floor(sentAt / 1000),
+      ...(offline ? { offline } : {}),
       ...(this.name ? { pushName: this.name } : {})
     };
     const file = typeof content === 'string' ? undefined : MEDIA.map((kind) => content[kind]).find(Buffer.isBuffer);
     if (file) this.wa.files.set(msg.key.id!, file);
-    conn.emit('messages', { type: 'notify', messages: [msg] });
+    conn.emit('messages', { type: offline ? 'append' : 'notify', messages: [msg] });
     return msg;
   }
 
@@ -272,6 +275,9 @@ export class FakeWhatsApp {
 
   /** @internal */
   nextId(prefix: string): string { return `${prefix}${++this.seq}`; }
+
+  /** @internal */
+  isOpen(line?: string): boolean { return !!this.pick(line, (c) => c.status() === 'open'); }
 
   /** @internal */
   waitForOpen(line?: string, timeout = DEFAULT_TIMEOUT): Promise<FakeConnection> { return this.waitForConn(line, 'open', timeout); }

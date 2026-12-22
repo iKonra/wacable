@@ -8,6 +8,12 @@
 - **New — test bots without a phone**: `@ikonra/wacable/testing` is a fake
   WhatsApp that drives real lines: users who write, wait for replies or expect
   silence, files, groups, receipts, drops, bans, rejections and pairing.
+- **Fixed — messages sent while the line was disconnected never reached
+  `message`**: they were only in the raw `messages` event, so every drop or
+  restart lost some. They now arrive on reconnecting with `offline: true`, once
+  each. Older than 24 h (`offlineMaxAgeMs`) they are skipped and counted in an
+  `OFFLINE_SKIPPED` warning. **If your bot is off for a while, expect it to
+  answer what piled up.** Custom transports mark them with `msg.offline`.
 - **New — statuses**: `line.postStatus()`, `deleteStatus()`, `statuses()` and
   `viewStatus()`; `statusPosted` and `statusDeleted` events. The ones already
   up when the device is linked are listed too.

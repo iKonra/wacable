@@ -130,6 +130,20 @@ test('a status posted by one engine is read by another, and so is its deletion',
   expect(toStatusDeleted(await read(deliver(sent.at(-1), bot, ana), ana))).toEqual({ id: second.key.id, from: got.key.participant });
 });
 
+test('the engine marks what was sent while the device was away', async () => {
+  const bot = account('5491100000009', '900', 5);
+  const ana = account('5491100000001', '100');
+  const { sock, sent } = server(bot, [ana]);
+  await sock.sendMessage(STATUS, { text: 'hi' }, { statusJidList: [ana.pn] });
+  const node: any = deliver(sent.at(-1), bot, ana);
+  expect((await read(structuredClone(node), ana)).offline).toBeUndefined();
+  await sock.sendMessage(STATUS, { text: 'again' }, { statusJidList: [ana.pn] });
+  const late: any = deliver(sent.at(-1), bot, ana);
+  late.attrs.offline = '0'; // the server numbers them from 0
+  const got = await read(late, ana);
+  expect(got).toMatchObject({ offline: true, message: { extendedTextMessage: { text: 'again' } } });
+});
+
 test('creating a group: the request, and who the server left out', async () => {
   const bot = account('5491100000009', '900', 5);
   const { sock, queries, answers } = server(bot, []);
