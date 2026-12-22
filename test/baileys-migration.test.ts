@@ -24,8 +24,8 @@ test('a Baileys session folder keeps its identity and its conversations', async 
   const syncKey = (await state.keys.get('app-state-sync-key', ['AAAA/w==']))['AAAA/w=='];
   expect(Buffer.from(syncKey.keyData)).toEqual(Buffer.alloc(32, 7));
 
-  const repo = makeSignalRepository({ creds: state.creds, keys: { ...state.keys, transaction: (fn: () => Promise<any>) => fn() } }, logger);
-  const text = await repo.decryptMessage({ jid: fixture.peer, type: fixture.next.type, ciphertext: Buffer.from(fixture.next.ciphertext, 'base64') });
+  const repo = makeSignalRepository({ creds: state.creds, keys: { ...state.keys, transaction: (fn: () => Promise<any>) => fn() } } as any, logger);
+  const text = await repo.decryptMessage({ jid: fixture.peer, type: fixture.next.type as 'msg', ciphertext: Buffer.from(fixture.next.ciphertext, 'base64') });
   expect(Buffer.from(text).toString()).toBe('escrito después de migrar');
   const inGroup = await repo.decryptGroupMessage({ group: fixture.group, authorJid: fixture.peer, msg: Buffer.from(fixture.nextGroup, 'base64') });
   expect(Buffer.from(inGroup).toString()).toBe('grupo después de migrar');
