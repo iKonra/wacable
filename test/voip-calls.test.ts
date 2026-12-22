@@ -45,6 +45,7 @@ class FakeRelay {
   clients: FakeChannel[] = [];
   allocates = 0;
   pings = 0;
+  /** corrupts the next audio packet of the first client (the caller) */
   tamperNext = false;
   connect = async (): Promise<MediaChannelLike> => { const c = new FakeChannel(this); this.clients.push(c); return c; };
   fromClient(src: FakeChannel, p: Buffer) {
@@ -61,7 +62,7 @@ class FakeRelay {
       return;
     }
     const out = Buffer.from(p);
-    if (this.tamperNext && kind === 'rtp') { this.tamperNext = false; out[out.length - 6] ^= 1; }
+    if (this.tamperNext && kind === 'rtp' && src === this.clients[0]) { this.tamperNext = false; out[out.length - 6] ^= 1; }
     for (const c of this.clients) if (c !== src) setImmediate(() => c.emit('packet', out));
   }
 }
