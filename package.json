@@ -60,7 +60,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsup",
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsup",
     "typecheck": "tsc -p . && tsc -p tsconfig.test.json",
     "test": "vitest run",
     "test:watch": "vitest",
