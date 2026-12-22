@@ -14,6 +14,7 @@ export type { StatusUpdate, StatusDeleted, StatusKind } from './line/statuses';
 export type { VoiceCall, VoiceCallState } from './voip/calls';
 export type { AudioCodec } from './voip/codec';
 export * from './line/line-manager';
+export type { Middleware, MiddlewareContext } from './line/middleware';
 export { Chat, SentMessage, AckTracker, TimeoutError, AckError, textOf, type AckStage, type MessageMatcher, type WaitOptions } from './line/automation';
 
 // building blocks

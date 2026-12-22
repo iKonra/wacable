@@ -14,6 +14,11 @@
   each. Older than 24 h (`offlineMaxAgeMs`) they are skipped and counted in an
   `OFFLINE_SKIPPED` warning. **If your bot is off for a while, expect it to
   answer what piled up.** Custom transports mark them with `msg.offline`.
+- **New — middleware**: `manager.use((ctx, next) => …)` and
+  `manager.use(matcher, fn)`. One message at a time per chat, in order; the
+  journal entry is closed only if the chain finishes.
+- **Fixed — a RegExp with the `g` flag**, used more than once in
+  `waitForMessage()` or `ask()`, could miss a message that matched.
 - **New — statuses**: `line.postStatus()`, `deleteStatus()`, `statuses()` and
   `viewStatus()`; `statusPosted` and `statusDeleted` events. The ones already
   up when the device is linked are listed too.

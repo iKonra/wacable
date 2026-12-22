@@ -63,7 +63,7 @@ export function matches(msg: WaMessage, matcher: MessageMatcher | undefined): bo
   if (typeof matcher === 'function') return matcher(msg);
   const text = textOf(msg);
   if (text === undefined) return false;
-  return typeof matcher === 'string' ? text.includes(matcher) : matcher.test(text);
+  return typeof matcher === 'string' ? text.includes(matcher) : text.search(matcher) >= 0; // test() would remember its position with /g
 }
 
 /**

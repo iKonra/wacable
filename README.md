@@ -88,6 +88,7 @@ only the connection to WhatsApp is fake.
 |---|---|
 | **Drops** | Each close is classified: retry with backoff, wait out a temporary ban, or stop for good. A 401 is checked with one more login before the session is deleted. |
 | **Crashes** | Credentials are written atomically with a backup. With `InboundJournal`, messages are on disk before your code runs, and the unfinished ones are replayed after a restart. |
+| **Middleware** | `manager.use()`: steps with `next()`, one message at a time per chat, and a failed one is replayed from the journal. |
 | **Messages sent while it was down** | They reach your bot when it reconnects, once each and marked `offline`; the ones older than 24 h (configurable) are only counted. |
 | **Silent sockets** | A connection that stays open but stops acknowledging messages is detected and replaced. |
 | **Sending limits** | With `SendGuard`: replies only, a pause between messages, daily caps, no broadcasts. It lowers the risk of reports and bans; it does not remove it. |

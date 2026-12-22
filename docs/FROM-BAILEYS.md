@@ -38,7 +38,7 @@ keys are behind, and some messages would not decrypt.
 |---|---|
 | `makeWASocket({ auth })` + `connection.update` + reconnect by hand | `new LineManager({ authRoot })`, `manager.startAll()` |
 | `sock.ev.on('creds.update', saveCreds)` | nothing: it is saved for you |
-| `sock.ev.on('messages.upsert', ({ messages, type }) => …)` | `manager.on('message', (line, msg) => …)`: one call per incoming message; those sent while you were disconnected have `offline: true` |
+| `sock.ev.on('messages.upsert', ({ messages, type }) => …)` | `manager.on('message', (line, msg) => …)`: one call per incoming message; those sent while you were disconnected have `offline: true`. Or `manager.use((ctx, next) => …)` |
 | `sock.sendMessage(jid, { text })` | `line.send(jid, 'text')`; the same content objects work |
 | `sock.sendMessage(jid, { text }, { quoted: msg })` | `line.reply(msg, 'text')` |
 | `downloadMediaMessage(msg, 'buffer', …)` | `line.downloadMedia(msg)` |

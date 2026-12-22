@@ -5,6 +5,7 @@ with the [README](../README.md).
 
 - [Lines and the LineManager](#lines-and-the-linemanager)
 - [Receiving and answering](#receiving-and-answering)
+- [Middleware](#middleware)
 - [Statuses](#statuses)
 - [Creating groups](#creating-groups)
 - [Testing your bot](#testing-your-bot)
@@ -99,6 +100,43 @@ const group = await line.socket?.groupMetadata('12036304@g.us');
 `line.socket` is `null` while disconnected and a new object after every
 reconnect, so read it each time. Sending through it skips SendGuard, and its
 methods may change in a minor version.
+
+## Middleware
+
+For a bot with more than one thing to do, `manager.use()` splits the work into
+steps. Each one decides whether the next runs:
+
+```js
+manager.use(async (ctx, next) => {            // only private chats
+  if (ctx.isPrivate) await next();
+});
+manager.use(async (ctx, next) => {            // errors of the steps below
+  try { await next(); } catch (err) {
+    console.error(ctx.chat, err);
+    throw err;                                // keeps it in the journal
+  }
+});
+manager.use(/^(hi|menu)$/i, (ctx) => ctx.reply('1. Opening hours', { wait: true }));
+manager.use(/^1$/, (ctx) => ctx.reply('Monday to Friday, 9 to 18', { wait: true }));
+manager.use((ctx) => ctx.reply('Write "menu"', { wait: true })); // anything else
+```
+
+`ctx` has `line`, `msg`, `text`, `chat`, `sender`, `isPrivate`, `isGroup`,
+`offline`, `replay`, `reply(content, opts)` and `state`, an object of yours to
+pass data along. Compared with a `message` listener:
+
+- **One message at a time per chat, in order**; different chats run in
+  parallel. A step that never finishes holds up its chat: after 5 minutes you
+  get a `MIDDLEWARE_SLOW` warning.
+- **`done()` is called for you** when the chain finishes. If it fails you get
+  `HANDLER_FAILED` and the journal replays the message after the next
+  connection. A journal with several `parts` still needs `ctx.done(part)`.
+- A replay of a message that is still being processed is ignored.
+- Messages that cannot be read yet are skipped; they come again when they can.
+
+With a journal, do not also handle messages in a `message` listener: the chain
+closes the entry without waiting for it. An answer to `chat.ask()` goes through
+the chain too, after the step that asked.
 
 ## Statuses
 

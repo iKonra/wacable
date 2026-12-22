@@ -15,6 +15,8 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Line, defaultTransport, reportHandlerFailure, type LineEvents, type LineInfo, type LineOptions } from './line';
+import { MiddlewareChain, type Middleware } from './middleware';
+import type { MessageMatcher } from './automation';
 import { hasSession } from '../auth/file-auth-state';
 import { VersionStore } from '../core/version';
 import type { ConnectionLog } from '../telemetry/conn-log';
@@ -63,6 +65,7 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
   logger: Logger | undefined;
   lineDefaults: LineOverrides;
   lines = new Map<string, Line>();
+  private _chain: MiddlewareChain | null = null;
 
   constructor({ transport, authRoot, versionStore, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null, logger, lineDefaults = {} }: LineManagerOptions) {
     super({ captureRejections: true });
@@ -91,6 +94,28 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
     const line = args[0] as Line;
     this.logger?.error({ err: error, lineId: line?.id, event }, 'an event listener failed');
     reportHandlerFailure(this, error, event, (w) => this.emit('warn', line, w));
+  }
+
+  /**
+   * Adds a middleware for the incoming messages of every line. They run in the
+   * order they were added; each decides whether the next one runs. With a
+   * matcher, only for the messages that match it (text contains / RegExp /
+   * predicate).
+   *
+   *   manager.use(async (ctx, next) => { if (ctx.isPrivate) await next(); });
+   *   manager.use(/^ping$/i, (ctx) => ctx.reply('pong'));
+   */
+  use(middleware: Middleware): this;
+  use(matcher: MessageMatcher, middleware: Middleware): this;
+  use(first: Middleware | MessageMatcher, middleware?: Middleware): this {
+    const chain = this._chain ?? new MiddlewareChain();
+    chain.add(first, middleware);
+    if (!this._chain) {
+      this._chain = chain;
+      // a rejection becomes a HANDLER_FAILED warning, as with any listener
+      this.on('message', (line, msg, ctx) => chain.handle(line, msg, ctx));
+    }
+    return this;
   }
 
   /** Line ids with a saved session in authRoot. */
