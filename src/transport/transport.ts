@@ -200,6 +200,9 @@ export interface StatusStyle {
 /**
  * A live connection. Events:
  *   'qr' (qr: string)                       pairing QR
+ *   'passkey' (PasskeyRequest)              linking goes on once `answerPasskey()` has the passkey's answer
+ *   'passkeyCode' ({ code })                the phone shows this code: `confirmPasskey()` if it is the same
+ *   'passkeyFailed' (error)
  *   'open' ({ me: { id: string, name?: string } })
  *   'close' (error)                         see core/close.describeClose
  *   'creds' ()                              credentials changed: persist them
@@ -224,6 +227,8 @@ export interface Connection extends EventEmitter {
   presence(jid: string, type: PresenceType): Promise<void>;
   read(keys: MessageKey[]): Promise<void>;
   requestPairingCode(phone: string): Promise<string>;
+  answerPasskey?(answer: string | object): Promise<void>;
+  confirmPasskey?(): Promise<void>;
   /** downloads and decrypts the file of a message (optional) */
   downloadMedia?(msg: WaMessage): Promise<Buffer>;
   /** posts a status that these JIDs (and this account) can see (optional, like the rest below) */

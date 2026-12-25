@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { LineManager, renderQr, textOf } from '../index';
 import { projectFiles } from './templates';
@@ -69,6 +70,33 @@ async function demo({ phone, dir, proxy, logout }: DemoOptions): Promise<void> {
     askedCode = true;
     const code = await line.requestPairingCode(number);
     console.log(`\nPairing code: ${code.slice(0, 4)}-${code.slice(4)}\nOn your phone: WhatsApp > Linked devices > Link a device > Link with phone number instead.`);
+  });
+
+  line.on('passkey', async ({ snippet }) => {
+    console.log(`\nThis account has a passkey, and WhatsApp wants it to link. Keep WhatsApp open on the phone, and:
+
+  1. Open https://web.whatsapp.com on this computer, in a browser that can use the passkey (or a phone that has it).
+  2. Open its console (F12 > Console), paste this and press Enter:
+
+${snippet}
+
+  3. Use the passkey. A box shows the answer: copy it, paste it here and press Enter.
+
+The answer links a device to your account: give it to nobody else.\n`);
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      for (;;) {
+        try { await line.answerPasskey(await rl.question('Answer: ')); break; } catch (err) { console.log(`${(err as Error).message}\n`); }
+      }
+      console.log('WhatsApp accepted it. Finish on the phone.');
+    } finally { rl.close(); }
+  });
+  line.on('passkeyCode', async ({ code }) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const same = await rl.question(`\nThe phone should show ${code}. Does it? (y/n) `);
+    rl.close();
+    if (/^[ys]/i.test(same)) await line.confirmPasskey();
+    else { console.log('Then it is not this link: try again.'); await quit(1); }
   });
 
   line.on('open', async ({ me }) => {

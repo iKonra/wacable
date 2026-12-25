@@ -1,0 +1,29 @@
+{
+  "options": {
+    "challenge": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+    "timeout": 600000,
+    "rpId": "whatsapp.com",
+    "allowCredentials": [],
+    "userVerification": "required",
+    "extensions": {
+      "uvm": true
+    },
+    "hints": [
+      "hybrid",
+      "client-device"
+    ]
+  },
+  "answer": {
+    "authenticatorAttachment": "platform",
+    "clientExtensionResults": {},
+    "id": "0yuPJDJYFIUlPLtCmIGyrpAuarV7skYxD3UlOmMuk8I",
+    "rawId": "0yuPJDJYFIUlPLtCmIGyrpAuarV7skYxD3UlOmMuk8I",
+    "response": {
+      "authenticatorData": "6GiQbHMCCZZu_0CMVdeBYw_LPJ3pYenpc4tN0OD9Xn8FAAAAAg",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3YyIsIm9yaWdpbiI6Imh0dHBzOi8vd2ViLndoYXRzYXBwLmNvbSIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+      "signature": "MEUCIGzk30bPFb-C2b0zM62J64mdt2Jn52Rdply1U5z1HzsIAiEAnedBrEt0IRI4N-zEetGY3EKBNIeTowQkRrRDTRpcw7w",
+      "userHandle": "AQID"
+    },
+    "type": "public-key"
+  }
+}

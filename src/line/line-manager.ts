@@ -27,7 +27,7 @@ import type { Transport } from '../transport/transport';
 import { errorMessage, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
 
-const FORWARDED = ['state', 'qr', 'open', 'close', 'message', 'messages', 'reaction', 'messageEdited', 'messageDeleted', 'pollVote', 'eventAnswer', 'groupMembers', 'statusPosted', 'statusDeleted', 'rejected', 'held', 'logged_out', 'banned', 'warn', 'ack', 'receipt', 'call', 'blocklist', 'restricted', 'incomingCall', 'queuedSent', 'queuedFailed'] as const;
+const FORWARDED = ['state', 'qr', 'passkey', 'passkeyCode', 'open', 'close', 'message', 'messages', 'reaction', 'messageEdited', 'messageDeleted', 'pollVote', 'eventAnswer', 'groupMembers', 'statusPosted', 'statusDeleted', 'rejected', 'held', 'logged_out', 'banned', 'warn', 'ack', 'receipt', 'call', 'blocklist', 'restricted', 'incomingCall', 'queuedSent', 'queuedFailed'] as const;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Line events, with the line prepended. */
@@ -155,6 +155,8 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
           process.nextTick(() => { throw warning.error; });
           return;
         }
+        // without an answer the link just hangs: say why
+        if (ev === 'passkey' && line.listenerCount(ev) === 1 && this.listenerCount(ev) === 0) line.emit('warn', { code: 'PASSKEY_NEEDED' });
         (this as EventEmitter).emit(ev, line, ...args);
       });
     }

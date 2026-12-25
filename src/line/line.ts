@@ -6,6 +6,8 @@
  * Events:
  *   'state'      (state, prev)
  *   'qr'         (qr)
+ *   'passkey'    ({ options, snippet, expiresAt })  linking needs the account's passkey: answerPasskey()
+ *   'passkeyCode' ({ code })  the phone shows this code: confirmPasskey()
  *   'open'       ({ me, linkedNow })
  *   'close'      ({ reason, info, retryInMs })
  *   'message'    (msg, { done(part?), replay, offline })   incoming message (journaled if a journal is set)
@@ -42,6 +44,7 @@ import { SendBlockedError, type GuardedAction, type SendGuard, type SendCheckCon
 import { GuardStore, GUARD_FILE } from '../send/guard-store';
 import type { InboundJournal } from '../journal/inbound-journal';
 import type { ConnectionLog } from '../telemetry/conn-log';
+import type { PasskeyRequest } from '../transport/passkey-answer';
 import { assertTransport, timestampMs, toJid, type BlocklistUpdate, type CallEvent, type Connection, type CreatedGroup, type GroupInfo, type GroupMembersUpdate, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type StatusStyle, type Transport, type WaMessage } from '../transport/transport';
 import { AckError, AckTracker, Chat, SentMessage, TimeoutError, contentOf, matches, textOf, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { STATUS_JID, STATUS_TTL_MS, StatusStore, toStatus, toStatusDeleted, type StatusDeleted, type StatusUpdate } from './statuses';
@@ -227,6 +230,10 @@ export interface LineInfo {
 export interface LineEvents {
   state: [state: LineState, prev: LineState];
   qr: [qr: string];
+  /** the account has a passkey: linking waits for `answerPasskey()` */
+  passkey: [request: PasskeyRequest];
+  /** the phone shows a code to finish linking: `confirmPasskey()` if it is this one */
+  passkeyCode: [info: { code: string }];
   open: [info: { me: LineInfo['me']; linkedNow: boolean }];
   close: [info: { reason: CloseReason; info: CloseInfo; retryInMs: number | null }];
   message: [msg: WaMessage, ctx: MessageContext];
@@ -503,6 +510,13 @@ export class Line extends EventEmitter<LineEvents> {
     const live = <A extends unknown[]>(fn: (...args: A) => void) => (...args: A) => { if (gen === this._gen) fn(...args); };
     conn.on('creds', live(() => { this._auth?.saveCreds().catch((err) => this.logger.warn({ err, lineId: this.id }, 'could not save creds')); }));
     conn.on('qr', live((qr: string) => { this._pairing = true; this.emit('qr', qr); }));
+    conn.on('passkey', live((request: PasskeyRequest) => {
+      this._pairing = true;
+      if (!this.listenerCount('passkey')) this.emit('warn', { code: 'PASSKEY_NEEDED' });
+      this.emit('passkey', request);
+    }));
+    conn.on('passkeyCode', live((info: { code: string }) => this.emit('passkeyCode', info)));
+    conn.on('passkeyFailed', live((error: Error) => this.emit('warn', { code: 'PASSKEY_FAILED', error })));
     conn.on('open', live((info?: { me?: LineInfo['me'] }) => this._onOpen(conn, info)));
     conn.on('close', live((err: unknown) => { void this._onClose(conn, err, gen); }));
     conn.on('messages', live((up: MessagesUpsert) => this._onMessages(up)));
@@ -1507,6 +1521,22 @@ export class Line extends EventEmitter<LineEvents> {
     if (!phone) throw new Error('A phone number is required to pair by code');
     this._pairing = true;
     return this._conn.requestPairingCode(phone);
+  }
+
+  /**
+   * Goes on linking an account that has a passkey, with what the browser gave
+   * for the `passkey` event (its JSON, as text or parsed). Throws
+   * `INVALID_PASSKEY` if it is not a good answer; another one can be sent.
+   */
+  async answerPasskey(answer: string | object): Promise<void> { await this._linking('answerPasskey').answerPasskey!(answer); }
+
+  /** The phone shows the code of `passkeyCode`: finishes linking. */
+  async confirmPasskey(): Promise<void> { await this._linking('confirmPasskey').confirmPasskey!(); }
+
+  private _linking(method: 'answerPasskey' | 'confirmPasskey'): Connection {
+    if (!this._conn) throw lineError('NO_PASSKEY_REQUEST', 'WhatsApp is not waiting for a passkey: the link was dropped, start again');
+    if (!this._conn[method]) throw lineError('NOT_SUPPORTED', `The transport "${this.transport.name}" does not support passkeys`);
+    return this._conn;
   }
 
   /** Disconnects without touching the session (it can be resumed with start()). */

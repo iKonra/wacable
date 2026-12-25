@@ -22,8 +22,10 @@ import type { CallAdapter } from '../voip/calls';
 import { languageForCountry } from '../identity/fingerprint';
 import { noopLogger } from '../util/logger';
 import { openScheduledMessage } from '../engine/Utils/scheduled-messages.js';
+import { getPlatformType } from '../engine/Utils/validate-connection.js';
 import { contentOf } from '../line/automation';
 import { STATUS_JID } from '../line/statuses';
+import { PasskeyLink } from './passkey';
 import { openSealed } from './sealed';
 import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, CreatedGroup, GroupInfo, GroupMember, GroupMembersUpdate, MessageKey, OpenedAnswer, Receipt, RestrictionUpdate, Transport, WaMessage, WaVersion } from './transport';
 
@@ -203,6 +205,21 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         const a = (node && node.attrs) || {};
         conn.emit('ack', { id: a.id, error: a.error });
       });
+      // an account with a passkey asks for it halfway through the link
+      const passkey = new PasskeyLink({
+        creds: auth.creds as any,
+        deviceType: getPlatformType(identity.browser[1]!),
+        query: (node) => sock.query(node as any) as Promise<any>,
+        onCreds: () => conn.emit('creds'),
+        onRequest: (request) => {
+          (sock as any).holdPairingQR(request.expiresAt - Date.now());
+          conn.emit('passkey', request);
+        },
+        onCode: (info) => conn.emit('passkeyCode', info)
+      });
+      const passkeyStep = (step: Promise<void>) => void step.catch((err) => { log.warn({ err }, 'the passkey link failed'); conn.emit('passkeyFailed', err); });
+      ws.on('CB:notification,type:passkey_prologue_request', (node: any) => passkeyStep(passkey.requested(node)));
+      ws.on('CB:notification,type:crsc_continuation', (node: any) => passkeyStep(passkey.continued(node)));
       ws.on('CB:ib,,offline_preview', () => conn.emit('offline:preview'));
       ws.on('CB:ib,,offline', () => conn.emit('offline:complete'));
       const touch = (node: BinaryNodeLike) => { if (node && node.attrs && node.attrs.offline != null) conn.emit('offline:activity'); };
@@ -263,6 +280,8 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         },
         raw: sock,
         requestPairingCode: (phone: string) => sock.requestPairingCode(String(phone).replace(/[^0-9]/g, '')),
+        answerPasskey: (answer: string | object) => passkey.answer(answer),
+        confirmPasskey: () => passkey.confirm(),
         end: (reason?: Error) => { try { sock.end(reason); } catch { /* already closed */ } },
         logout: () => sock.logout(),
         updateBlock: (jid: string, action: 'block' | 'unblock') => sock.updateBlockStatus(jid, action),

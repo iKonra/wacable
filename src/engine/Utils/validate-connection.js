@@ -67,7 +67,7 @@ export const generateLoginNode = (userJid, config) => {
     };
     return proto.ClientPayload.fromObject(payload);
 };
-const getPlatformType = (platform) => {
+export const getPlatformType = (platform) => {
     const platformType = platform.toUpperCase();
     if (platformType === 'ANDROID') {
         return proto.DeviceProps.PlatformType.ANDROID_PHONE;

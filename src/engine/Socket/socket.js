@@ -1193,6 +1193,12 @@ export const makeSocket = (config) => {
     ws.on('close', () => void onConnectionEnd(new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed }), 'transport'));
     // the server terminated the connection
     ws.on('CB:xmlstreamend', () => void onConnectionEnd(new Boom('Connection Terminated by Server', { statusCode: DisconnectReason.connectionClosed }), 'server'));
+    /** Linking goes on without the QR (a passkey is being asked for): stops showing new ones, and gives up later. */
+    const holdPairingQR = (timeoutMs) => {
+        clearTimeout(qrTimer);
+        refreshPairingQR = undefined;
+        qrTimer = setTimeout(() => void onConnectionEnd(new Boom('Passkey link timed out', { statusCode: DisconnectReason.timedOut }), 'local'), timeoutMs);
+    };
     // QR gen
     ws.on('CB:iq,type:set,pair-device', async (stanza) => {
         const iq = {
@@ -1564,6 +1570,7 @@ export const makeSocket = (config) => {
         refreshMediaConn,
         getMediaHost,
         requestPairingCode,
+        holdPairingQR,
         updateServerTimeOffset,
         sendUnifiedSession,
         wamBuffer: publicWAMBuffer,

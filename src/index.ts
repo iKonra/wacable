@@ -31,6 +31,7 @@ export * from './send/send-guard';
 export * from './send/naturalness';
 export * from './net/proxy-agent';
 export * from './transport/transport';
+export type { PasskeyAnswer, PasskeyOptions, PasskeyRequest } from './transport/passkey-answer';
 export { createNativeTransport, type NativeTransportOptions } from './transport/native';
 export * from './trace/bus';
 export * from './trace/exporters';

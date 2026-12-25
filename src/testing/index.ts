@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { CallEvent, Connection, ConnStatus, CreatedGroup, GroupInfo, GroupMembersUpdate, MessageKey, OpenedAnswer, Transport, WaMessage } from '../transport/transport';
+import { passkeySnippet } from '../transport/passkey-answer';
 import { optionHash, type EventAnswer } from '../line/interactions';
 import { STATUS_JID } from '../line/statuses';
 import { matches, textOf, waitFor, TimeoutError, type MessageMatcher, type WaitOptions } from '../line/automation';
@@ -287,11 +288,18 @@ export class FakeWhatsApp {
     return user;
   }
 
-  /** With `pairing: true`: scans the QR a line is showing. */
-  async scan(line?: string, { timeout = DEFAULT_TIMEOUT }: { timeout?: number } = {}): Promise<void> {
+  /**
+   * With `pairing: true`: scans the QR a line is showing. With `passkey`, the
+   * account has one: the line emits `passkey` and opens after `answerPasskey()`
+   * (which takes anything here).
+   */
+  async scan(line?: string, { timeout = DEFAULT_TIMEOUT, passkey = false }: { timeout?: number; passkey?: boolean } = {}): Promise<void> {
     const conn = await this.waitForConn(line, 'connecting', timeout);
-    this.paired.add(conn.lineId);
-    conn.open();
+    const link = () => { this.paired.add(conn.lineId); conn.open(); };
+    if (!passkey) return link();
+    conn.answerPasskey = async () => link();
+    const options = { challenge: 'ZmFrZQ', rpId: 'whatsapp.com', timeout: 600000 };
+    conn.emit('passkey', { options, snippet: passkeySnippet(options), expiresAt: Date.now() + options.timeout });
   }
 
   /**
