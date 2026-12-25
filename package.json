@@ -68,7 +68,8 @@
     "check": "npm run typecheck && npm test && npm run build && npm run test:package",
     "prepublishOnly": "npm run check",
     "test:phone": "node scripts/phone-check.mjs",
-    "test:live": "vitest run --config vitest.live.config.ts"
+    "test:live": "vitest run --config vitest.live.config.ts",
+    "bench": "node scripts/bench.mjs"
   },
   "keywords": [
     "whatsapp",
