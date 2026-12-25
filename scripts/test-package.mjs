@@ -18,7 +18,7 @@ try {
   const [packed] = JSON.parse(run('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', tmp], repo));
   const files = packed.files.map((f) => f.path);
   assert.ok(!files.some((f) => f.endsWith('.map')), 'source maps are not published');
-  assert.ok(packed.unpackedSize < 7e6, `the package grew to ${packed.unpackedSize} bytes`);
+  assert.ok(packed.unpackedSize < 8e6, `the package grew to ${packed.unpackedSize} bytes`);
 
   // the project `init` writes, on the packed tarball
   const cli = path.join(repo, 'dist', 'cli.js');

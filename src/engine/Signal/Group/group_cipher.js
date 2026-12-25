@@ -1,4 +1,5 @@
 import { decrypt, encrypt } from '../../../signal/crypto.js';
+import { MessageCounterError, SessionError } from '../../../signal/errors.js';
 import { SenderKeyMessage } from './sender-key-message.js';
 import { SenderKeyName } from './sender-key-name.js';
 import { SenderKeyRecord } from './sender-key-record.js';
@@ -32,7 +33,7 @@ export class GroupCipher {
         const senderKeyMessage = new SenderKeyMessage(null, null, null, null, senderKeyMessageBytes);
         const senderKeyState = record.getSenderKeyState(senderKeyMessage.getKeyId());
         if (!senderKeyState) {
-            throw new Error('No session found to decrypt message');
+            throw new SessionError('No session found to decrypt message');
         }
         senderKeyMessage.verifySignature(senderKeyState.getSigningKeyPublic());
         const senderKey = this.getSenderKey(senderKeyState, senderKeyMessage.getIteration());
@@ -50,7 +51,8 @@ export class GroupCipher {
                 }
                 return messageKey;
             }
-            throw new Error(`Received message with old counter: ${senderChainKey.getIteration()}, ${iteration}`);
+            // a redelivery of a message already read: acknowledged, not asked for again
+            throw new MessageCounterError('Key used already or never filled');
         }
         if (iteration - senderChainKey.getIteration() > 2000) {
             throw new Error('Over 2000 messages into the future!');

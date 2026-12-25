@@ -1,8 +1,8 @@
 import { WacableError as Boom } from '../../util/errors.js';
-import { createHash, randomBytes } from 'crypto';
+import { createHash, randomBytes, randomInt } from 'crypto';
 import { proto } from '../WAProto/index.js';
 import { DisconnectReason } from '../Types/index.js';
-import { getAllBinaryNodeChildren, jidDecode } from '../WABinary/index.js';
+import { getAllBinaryNodeChildren, getBinaryNodeChild, jidDecode } from '../WABinary/index.js';
 import { sha256 } from './crypto.js';
 export const BufferJSON = {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -19,11 +19,15 @@ export const BufferJSON = {
         }
         if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
             const keys = Object.keys(value);
-            if (keys.length > 0 && keys.every(k => !isNaN(parseInt(k, 10)))) {
-                const values = Object.values(value);
-                if (values.every(v => typeof v === 'number')) {
-                    return Buffer.from(values);
-                }
+            if (keys.length > 0 &&
+                keys.every((k, i) => {
+                    if (k !== String(i)) {
+                        return false;
+                    }
+                    const v = value[k];
+                    return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 255;
+                })) {
+                return Buffer.from(keys.map(k => value[k]));
             }
         }
         return value;
@@ -57,7 +61,8 @@ export const generateParticipantHashV2 = (participants) => {
 };
 export const encodeWAMessage = (message) => writeRandomPadMax16(proto.Message.encode(message).finish());
 export const generateRegistrationId = () => {
-    return Uint16Array.from(randomBytes(2))[0] & 16383;
+    // WA Web picks from 1..16380 and never uses 0 (WASignalOther)
+    return randomInt(1, 16381);
 };
 export const encodeBigEndian = (e, t = 4) => {
     let r = e;
@@ -193,17 +198,39 @@ export const getStatusFromReceiptType = (type) => {
     }
     return status;
 };
-const CODE_MAP = {
-    conflict: DisconnectReason.connectionReplaced
-};
+/** stream error code after which WhatsApp Web logs out (`WAWebHandleStreamError`) */
+const STREAM_ERROR_LOGOUT_CODE = 516;
 /**
- * Stream errors generally provide a reason, map that to a baileys DisconnectReason
- * @param reason the string reason given, eg. "conflict"
+ * Maps a `<stream:error>` node to a Baileys `DisconnectReason`, following WhatsApp Web
+ * (`WAWebHandleStreamError`). The checks run in this order:
+ * 1. a `<conflict>` child, wherever it is among the children and whatever the `code` attribute says: `type="replaced"` is 440
+ *    (`connectionReplaced`), another client took over. Any other type is 401 (`loggedOut`), since WA Web
+ *    treats every other type as `device_removed`, clears its credentials and logs out.
+ * 2. the `code` attribute: 516 is 401 (`loggedOut`), as WA Web logs out on it. Any other code is passed
+ *    through (for example 500, 503, 515).
+ * 3. no `code` and any other child (`<ack>`, `<xml-not-well-formed>`, unknown or none): 408 (`connectionLost`).
+ *    WA Web only closes the socket and reconnects; the credentials are fine.
+ * @param node the `<stream:error>` node
  */
 export const getErrorCodeFromStreamError = (node) => {
-    const [reasonNode] = getAllBinaryNodeChildren(node);
+    const conflictNode = getBinaryNodeChild(node, 'conflict');
+    const [firstChild] = getAllBinaryNodeChildren(node);
+    const reasonNode = conflictNode || firstChild;
     let reason = reasonNode?.tag || 'unknown';
-    const statusCode = +(node.attrs.code || CODE_MAP[reason] || DisconnectReason.badSession);
+    let statusCode;
+    if (conflictNode) {
+        statusCode =
+            conflictNode.attrs.type === 'replaced' ? DisconnectReason.connectionReplaced : DisconnectReason.loggedOut;
+    }
+    else if (node.attrs.code) {
+        statusCode = +node.attrs.code;
+        if (statusCode === STREAM_ERROR_LOGOUT_CODE) {
+            statusCode = DisconnectReason.loggedOut;
+        }
+    }
+    else {
+        statusCode = DisconnectReason.connectionLost;
+    }
     if (statusCode === DisconnectReason.restartRequired) {
         reason = 'restart required';
     }
@@ -303,4 +330,39 @@ export function bytesToCrockford(buffer) {
 }
 export function encodeNewsletterMessage(message) {
     return proto.Message.encode(message).finish();
+}
+/**
+ * Schedule an async function on the microtask queue.
+ *
+ * Catches synchronous throws and promise rejections from the function.
+ * When the logger supplies an `error` method, reports failures there with
+ * the supplied context.
+ *
+ * @param work the async work to run detached
+ * @param logger child logger to use for error reporting
+ * @param context structured context attached to the log entry (operation
+ *                name, ids, etc.) so operators can correlate the failure
+ *                with the call site
+ */
+export function runDetached(work, logger, context = {}) {
+    // Schedule `work()` on a microtask rather than calling it inline. An
+    // `async` function still runs its synchronous prologue (variable
+    // initialization, the first chunk before any await) in the caller's
+    // tick when invoked directly, which defeats the "detached" name: a
+    // caller firing many runDetached calls in a hot loop would still feel
+    // the prologue cost on its own clock. Scheduling via
+    // `Promise.resolve().then(work)` defers the entire body — sync
+    // prologue included — to the microtask queue, and additionally folds
+    // synchronous throws from `work` into the same rejection-handling
+    // path as async rejections (the `.catch` below handles both
+    // uniformly, so the previous try/catch around the synchronous call
+    // is no longer needed).
+    //
+    // `err` goes LAST in the log spread so a caller-supplied `context.err`
+    // can't shadow the actual exception in the structured log.
+    Promise.resolve()
+        .then(work)
+        .catch((err) => {
+        logger.error?.({ ...context, err }, 'runDetached: detached work rejected');
+    });
 }

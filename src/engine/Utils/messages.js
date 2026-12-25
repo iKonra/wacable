@@ -1,15 +1,21 @@
 import { WacableError as Boom } from '../../util/errors.js';
 import { randomBytes } from 'crypto';
 import { promises as fs } from 'fs';
-import {} from 'stream';
 import { proto } from '../WAProto/index.js';
+import {} from 'stream';
 import { CALL_AUDIO_PREFIX, CALL_VIDEO_PREFIX, MEDIA_KEYS, URL_REGEX, WA_DEFAULT_EPHEMERAL } from '../Defaults/index.js';
 import { WAMessageStatus, WAProto } from '../Types/index.js';
 import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary/index.js';
 import { sha256 } from './crypto.js';
 import { generateMessageIDV2, getKeyAuthor, unixTimestampSeconds } from './generics.js';
-import { downloadContentFromMessage, encryptedStream, generateThumbnail, getAudioDuration, getAudioWaveform, getRawMediaUploadData } from './messages-media.js';
+import { hasGroupStatusWrapper, isGroupStatusAddon, wrapGroupStatusMessage } from './group-status.js';
+import { httpFetch } from './http-request.js';
+import { buildInteractiveContent, buildListMessage, buildNativeFlowResponse, buildTemplateMessage, replyButtonsToInteractive } from './interactive-messages.js';
+import { downloadContentFromMessage, encryptedStream, generateThumbnail, getAudioDuration, getAudioMimetype, getAudioWaveform, getRawMediaUploadData, getVideoMetadata, isAnimatedWebp, isAnimatedWebpFile } from './messages-media.js';
+import { registerNewsletterMediaHandle } from './newsletter-media.js';
 import { shouldIncludeReportingToken } from './reporting-utils.js';
+import { prepareStickerPackMessage } from './sticker-pack.js';
+import { canCarryStickerSound, readStickerSound, wrapSoundSticker } from './sticker-sound.js';
 const MIMETYPE_MAP = {
     image: 'image/jpeg',
     video: 'video/mp4',
@@ -44,20 +50,18 @@ export const generateLinkPreviewIfRequired = async (text, getUrlInfo, logger) =>
         }
     }
 };
-const assertColor = async (color) => {
-    let assertedColor;
+/** ARGB value of a hex string (`#RRGGBB` or `#AARRGGBB`) or a number, as an unsigned 32 bit integer */
+const assertColor = (color) => {
     if (typeof color === 'number') {
-        assertedColor = color > 0 ? color : 0xffffffff + Number(color) + 1;
+        return color >>> 0;
     }
-    else {
-        let hex = color.trim().replace('#', '');
-        if (hex.length <= 6) {
-            hex = 'FF' + hex.padStart(6, '0');
-        }
-        assertedColor = parseInt(hex, 16);
-        return assertedColor;
+    let hex = color.trim().replace('#', '');
+    if (hex.length <= 6) {
+        hex = 'FF' + hex.padStart(6, '0');
     }
+    return parseInt(hex, 16);
 };
+const hasBackgroundColor = ({ backgroundColor }) => typeof backgroundColor === 'number' || !!backgroundColor;
 export const prepareWAMessageMedia = async (message, options) => {
     const logger = options.logger;
     let mediaType;
@@ -74,17 +78,29 @@ export const prepareWAMessageMedia = async (message, options) => {
         media: message[mediaType]
     };
     delete uploadData[mediaType];
-    // check if cacheable + generate cache key
-    const cacheableKey = typeof uploadData.media === 'object' &&
+    // a sidecar only matches the encryption it was computed from; a caller-supplied
+    // one (e.g. copied off a received message) would break partial playback
+    delete uploadData.streamingSidecar;
+    const isNewsletter = !!options.jid && isJidNewsletter(options.jid);
+    // a voice note always goes out as Ogg Opus; other audio gets the type of the file
+    const requiresAudioMimetype = mediaType === 'audio' && !uploadData.mimetype && !uploadData.ptt;
+    // The protobuf cache holds encrypted chat media and cannot carry a newsletter upload handle.
+    const cacheableKey = !isNewsletter &&
+        typeof uploadData.media === 'object' &&
         'url' in uploadData.media &&
         !!uploadData.media.url &&
         !!options.mediaCache &&
-        mediaType + ':' + uploadData.media.url.toString();
+        // kept apart, as an entry of the other kind can hold a mimetype set by the caller
+        (requiresAudioMimetype ? 'audio-detected' : mediaType) + ':' + uploadData.media.url.toString();
     if (mediaType === 'document' && !uploadData.fileName) {
         uploadData.fileName = 'file';
     }
     if (!uploadData.mimetype) {
         uploadData.mimetype = MIMETYPE_MAP[mediaType];
+    }
+    // set before the cache is read: the color belongs to this message, not to the uploaded file
+    if (mediaType === 'audio' && uploadData.ptt === true && hasBackgroundColor(options)) {
+        uploadData.backgroundArgb = assertColor(options.backgroundColor);
     }
     if (cacheableKey) {
         const mediaBuff = await options.mediaCache.get(cacheableKey);
@@ -92,21 +108,108 @@ export const prepareWAMessageMedia = async (message, options) => {
             logger?.debug({ cacheableKey }, 'got media cache hit');
             const obj = proto.Message.decode(mediaBuff);
             const key = `${mediaType}Message`;
+            if (requiresAudioMimetype) {
+                // the cached message has the type read from the file
+                delete uploadData.mimetype;
+            }
+            // the cached copy may carry the color of the message that uploaded it
+            delete obj.audioMessage?.backgroundArgb;
             Object.assign(obj[key], { ...uploadData, media: undefined });
             return obj;
         }
     }
-    const isNewsletter = !!options.jid && isJidNewsletter(options.jid);
+    const requiresDurationComputation = mediaType === 'audio' && typeof uploadData.seconds === 'undefined';
+    const requiresThumbnailComputation = (mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined';
+    const requiresWaveformProcessing = mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined';
+    // without these the recipient sees no duration & a guessed bubble shape until the video downloads
+    const requiresVideoMetadata = mediaType === 'video' &&
+        (typeof uploadData.seconds === 'undefined' ||
+            typeof uploadData.width === 'undefined' ||
+            typeof uploadData.height === 'undefined');
+    // WA Web sets isAnimated from the file (WAWebStickerUtils); callers rarely know to pass it
+    let requiresAnimationDetection = mediaType === 'sticker' && typeof uploadData.isAnimated === 'undefined';
+    if (requiresAnimationDetection && Buffer.isBuffer(uploadData.media)) {
+        uploadData.isAnimated = isAnimatedWebp(uploadData.media);
+        requiresAnimationDetection = false;
+    }
+    /** Fills in what the receiving client needs to render the media and the caller left out */
+    const addMediaMetadata = async (filePath) => {
+        try {
+            if (requiresAudioMimetype) {
+                // on its own, so a failure doesn't cost the duration as well
+                const detected = await getAudioMimetype(filePath).catch(err => {
+                    logger?.warn({ err }, 'failed to read audio mimetype');
+                    return undefined;
+                });
+                uploadData.mimetype = detected ?? uploadData.mimetype;
+                logger?.debug({ mimetype: uploadData.mimetype }, 'read audio mimetype');
+            }
+            if (requiresThumbnailComputation) {
+                const { thumbnail, originalImageDimensions } = await generateThumbnail(filePath, mediaType, options);
+                uploadData.jpegThumbnail = thumbnail;
+                if (originalImageDimensions) {
+                    uploadData.width ?? (uploadData.width = originalImageDimensions.width);
+                    uploadData.height ?? (uploadData.height = originalImageDimensions.height);
+                    logger?.debug('set dimensions');
+                }
+                logger?.debug('generated thumbnail');
+            }
+            if (requiresDurationComputation) {
+                uploadData.seconds = await getAudioDuration(filePath);
+                logger?.debug('computed audio duration');
+            }
+            if (requiresVideoMetadata) {
+                const metadata = await getVideoMetadata(filePath);
+                if (metadata) {
+                    uploadData.seconds ?? (uploadData.seconds = metadata.seconds);
+                    // keep caller-provided dimensions together rather than mixing them with the file's
+                    if (typeof uploadData.width === 'undefined' && typeof uploadData.height === 'undefined') {
+                        uploadData.width = metadata.width;
+                        uploadData.height = metadata.height;
+                    }
+                    logger?.debug({ metadata }, 'read video metadata');
+                }
+            }
+            if (requiresWaveformProcessing) {
+                uploadData.waveform = await getAudioWaveform(filePath, logger);
+                logger?.debug('processed waveform');
+            }
+            if (requiresAnimationDetection) {
+                uploadData.isAnimated = await isAnimatedWebpFile(filePath);
+                logger?.debug({ isAnimated: uploadData.isAnimated }, 'detected sticker animation');
+            }
+        }
+        catch (error) {
+            logger?.warn({ trace: error.stack }, 'failed to obtain extra info');
+        }
+    };
     if (isNewsletter) {
-        logger?.info({ key: cacheableKey }, 'Preparing raw media for newsletter');
+        logger?.info('Preparing raw media for newsletter');
         const { filePath, fileSha256, fileLength } = await getRawMediaUploadData(uploadData.media, options.mediaTypeOverride || mediaType, logger);
-        const fileSha256B64 = fileSha256.toString('base64');
-        const { mediaUrl, directPath } = await options.upload(filePath, {
-            fileEncSha256B64: fileSha256B64,
-            mediaType: mediaType,
-            timeoutMs: options.mediaUploadTimeoutMs
-        });
-        await fs.unlink(filePath);
+        let uploadType = mediaType;
+        if (mediaType === 'video') {
+            uploadType = uploadData.ptv ? 'ptv' : uploadData.gifPlayback ? 'gif' : 'video';
+        }
+        else if (mediaType === 'audio' && uploadData.ptt) {
+            uploadType = 'ptt';
+        }
+        // channel media is sent unencrypted, so the uploaded file is the original
+        const metadata = addMediaMetadata(filePath);
+        let upload;
+        try {
+            upload = await options.upload(filePath, {
+                fileEncSha256B64: fileSha256.toString('base64'),
+                mediaType: uploadType,
+                timeoutMs: options.mediaUploadTimeoutMs,
+                newsletter: true
+            });
+        }
+        finally {
+            // addMediaMetadata never rejects; let it finish reading the file before it is removed
+            await metadata;
+            await fs.unlink(filePath).catch(err => logger?.warn({ err }, 'failed to remove temporary newsletter media'));
+        }
+        const { mediaUrl, directPath, handle, thumbnailDirectPath, thumbnailSha256 } = upload;
         const obj = WAProto.Message.fromObject({
             // todo: add more support here
             [`${mediaType}Message`]: MessageTypeProto[mediaType].fromObject({
@@ -114,6 +217,10 @@ export const prepareWAMessageMedia = async (message, options) => {
                 directPath,
                 fileSha256,
                 fileLength,
+                // channel previews load this server-generated thumbnail (WAWebGenerateImageMessageProto)
+                ...(thumbnailDirectPath && thumbnailSha256
+                    ? { thumbnailDirectPath, thumbnailSha256: Buffer.from(thumbnailSha256, 'base64') }
+                    : {}),
                 ...uploadData,
                 media: undefined
             })
@@ -125,73 +232,42 @@ export const prepareWAMessageMedia = async (message, options) => {
         if (obj.stickerMessage) {
             obj.stickerMessage.stickerSentTs = Date.now();
         }
-        if (cacheableKey) {
-            logger?.debug({ cacheableKey }, 'set cache');
-            await options.mediaCache.set(cacheableKey, WAProto.Message.encode(obj).finish());
+        if (handle) {
+            const key = getContentType(obj);
+            const payload = key && obj[key];
+            if (payload && typeof payload === 'object') {
+                registerNewsletterMediaHandle(payload, handle);
+            }
         }
         return obj;
     }
-    const requiresDurationComputation = mediaType === 'audio' && typeof uploadData.seconds === 'undefined';
-    const requiresThumbnailComputation = (mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined';
-    const requiresWaveformProcessing = mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined';
-    const requiresAudioBackground = options.backgroundColor && mediaType === 'audio' && uploadData.ptt === true;
-    const requiresOriginalForSomeProcessing = requiresDurationComputation || requiresThumbnailComputation;
-    const { mediaKey, encFilePath, originalFilePath, fileEncSha256, fileSha256, fileLength } = await encryptedStream(uploadData.media, options.mediaTypeOverride || mediaType, {
+    const requiresOriginalForSomeProcessing = requiresAudioMimetype ||
+        requiresDurationComputation ||
+        requiresThumbnailComputation ||
+        requiresWaveformProcessing ||
+        requiresVideoMetadata ||
+        requiresAnimationDetection;
+    const { mediaKey, encFilePath, originalFilePath, fileEncSha256, fileSha256, fileLength, streamingSidecar } = await encryptedStream(uploadData.media, options.mediaTypeOverride || mediaType, {
         logger,
         saveOriginalFileIfRequired: requiresOriginalForSomeProcessing,
         opts: options.options
     });
     const fileEncSha256B64 = fileEncSha256.toString('base64');
-    const [{ mediaUrl, directPath }] = await Promise.all([
-        (async () => {
-            const result = await options.upload(encFilePath, {
-                fileEncSha256B64,
-                mediaType,
-                timeoutMs: options.mediaUploadTimeoutMs
-            });
-            logger?.debug({ mediaType, cacheableKey }, 'uploaded media');
-            return result;
-        })(),
-        (async () => {
-            try {
-                if (requiresThumbnailComputation) {
-                    const { thumbnail, originalImageDimensions } = await generateThumbnail(originalFilePath, mediaType, options);
-                    uploadData.jpegThumbnail = thumbnail;
-                    if (!uploadData.width && originalImageDimensions) {
-                        uploadData.width = originalImageDimensions.width;
-                        uploadData.height = originalImageDimensions.height;
-                        logger?.debug('set dimensions');
-                    }
-                    logger?.debug('generated thumbnail');
-                }
-                if (requiresDurationComputation) {
-                    uploadData.seconds = await getAudioDuration(originalFilePath);
-                    logger?.debug('computed audio duration');
-                }
-                if (requiresWaveformProcessing) {
-                    uploadData.waveform = await getAudioWaveform(originalFilePath, logger);
-                    logger?.debug('processed waveform');
-                }
-                if (requiresAudioBackground) {
-                    uploadData.backgroundArgb = await assertColor(options.backgroundColor);
-                    logger?.debug('computed backgroundColor audio status');
-                }
-            }
-            catch (error) {
-                logger?.warn({ trace: error.stack }, 'failed to obtain extra info');
-            }
-        })()
-    ]).finally(async () => {
-        try {
-            await fs.unlink(encFilePath);
-            if (originalFilePath) {
-                await fs.unlink(originalFilePath);
-            }
-            logger?.debug('removed tmp files');
-        }
-        catch (error) {
-            logger?.warn('failed to remove tmp file');
-        }
+    const metadata = addMediaMetadata(originalFilePath);
+    const { mediaUrl, directPath } = await (async () => {
+        const result = await options.upload(encFilePath, {
+            fileEncSha256B64,
+            mediaType,
+            timeoutMs: options.mediaUploadTimeoutMs
+        });
+        logger?.debug({ mediaType, cacheableKey }, 'uploaded media');
+        return result;
+    })().finally(async () => {
+        // addMediaMetadata never rejects; let it finish reading the original before it is removed
+        await metadata;
+        // each on its own, so a failure doesn't leave the other file behind
+        await Promise.all([encFilePath, originalFilePath].map(path => path && fs.unlink(path).catch(err => logger?.warn({ err }, 'failed to remove tmp file'))));
+        logger?.debug('removed tmp files');
     });
     const obj = WAProto.Message.fromObject({
         [`${mediaType}Message`]: MessageTypeProto[mediaType].fromObject({
@@ -201,6 +277,7 @@ export const prepareWAMessageMedia = async (message, options) => {
             fileEncSha256,
             fileSha256,
             fileLength,
+            ...(streamingSidecar ? { streamingSidecar } : {}),
             mediaKeyTimestamp: unixTimestampSeconds(),
             ...uploadData,
             media: undefined
@@ -273,7 +350,29 @@ function hasOptionalProperty(obj, key) {
 export const generateWAMessageContent = async (message, options) => {
     var _a, _b;
     let m = {};
-    if (hasNonNullishProperty(message, 'text')) {
+    const prepareInteractiveMedia = media => prepareWAMessageMedia(media, options);
+    // a raw buttonsMessage is dropped by WA Web and not rendered by the phone apps, only its copy button form is
+    if (message.buttonsMessage) {
+        throw new Boom('buttonsMessage is no longer sent; use replyButtons or interactive (native flow) instead', {
+            statusCode: 400
+        });
+    }
+    else if (hasNonNullishProperty(message, 'interactive')) {
+        m = await buildInteractiveContent(message.interactive, prepareInteractiveMedia, options.logger);
+    }
+    else if (hasNonNullishProperty(message, 'replyButtons')) {
+        m = await buildInteractiveContent(replyButtonsToInteractive(message.replyButtons), prepareInteractiveMedia, options.logger);
+    }
+    else if (hasNonNullishProperty(message, 'template')) {
+        m.templateMessage = await buildTemplateMessage(message.template, prepareInteractiveMedia);
+    }
+    else if (hasNonNullishProperty(message, 'list')) {
+        m.listMessage = buildListMessage(message.list);
+    }
+    else if (hasNonNullishProperty(message, 'nativeFlowResponse')) {
+        m.interactiveResponseMessage = buildNativeFlowResponse(message.nativeFlowResponse);
+    }
+    else if (hasNonNullishProperty(message, 'text')) {
         const extContent = { text: message.text };
         let urlInfo = message.linkPreview;
         if (typeof urlInfo === 'undefined') {
@@ -296,8 +395,8 @@ export const generateWAMessageContent = async (message, options) => {
                 extContent.thumbnailEncSha256 = img.fileEncSha256;
             }
         }
-        if (options.backgroundColor) {
-            extContent.backgroundArgb = await assertColor(options.backgroundColor);
+        if (hasBackgroundColor(options)) {
+            extContent.backgroundArgb = assertColor(options.backgroundColor);
         }
         if (options.font) {
             extContent.font = options.font;
@@ -323,7 +422,19 @@ export const generateWAMessageContent = async (message, options) => {
         if (!message.react.senderTimestampMs) {
             message.react.senderTimestampMs = Date.now();
         }
-        m.reactionMessage = WAProto.Message.ReactionMessage.create(message.react);
+        const react = options.jid && isJidStatusBroadcast(options.jid) && message.react.key
+            ? {
+                ...message.react,
+                key: {
+                    ...message.react.key,
+                    remoteJid: message.react.key.remoteJid || options.jid,
+                    ...(message.react.key.participant
+                        ? { participant: jidNormalizedUser(message.react.key.participant) }
+                        : {})
+                }
+            }
+            : message.react;
+        m.reactionMessage = WAProto.Message.ReactionMessage.create(react);
     }
     else if (hasNonNullishProperty(message, 'delete')) {
         m.protocolMessage = {
@@ -354,7 +465,11 @@ export const generateWAMessageContent = async (message, options) => {
         if (options.getProfilePicUrl) {
             const pfpUrl = await options.getProfilePicUrl(message.groupInvite.jid, 'preview');
             if (pfpUrl) {
-                const resp = await fetch(pfpUrl, { method: 'GET', dispatcher: options?.options?.dispatcher });
+                const resp = await httpFetch(pfpUrl, {
+                    method: 'GET',
+                    dispatcher: options.options?.dispatcher,
+                    agent: options.options?.agent
+                });
                 if (resp.ok) {
                     const buf = Buffer.from(await resp.arrayBuffer());
                     m.groupInviteMessage.jpegThumbnail = buf;
@@ -370,13 +485,27 @@ export const generateWAMessageContent = async (message, options) => {
         m.pinInChatMessage.senderTimestampMs = Date.now();
         m.messageContextInfo.messageAddOnDurationInSecs = message.type === 1 ? message.time || 86400 : 0;
     }
+    else if (hasNonNullishProperty(message, 'keep') || hasNonNullishProperty(message, 'unkeep')) {
+        const undo = !hasNonNullishProperty(message, 'keep');
+        const key = undo ? message.unkeep : message.keep;
+        if (!key.id || !key.remoteJid) {
+            throw new Boom('keep and unkeep require the key of the message', { statusCode: 400 });
+        }
+        const { remoteJid, fromMe, id, participant } = key;
+        m.keepInChatMessage = {
+            key: { remoteJid, fromMe: !!fromMe, id, ...(participant ? { participant } : {}) },
+            keepType: undo ? proto.KeepType.UNDO_KEEP_FOR_ALL : proto.KeepType.KEEP_FOR_ALL,
+            timestampMs: Date.now()
+        };
+    }
     else if (hasNonNullishProperty(message, 'buttonReply')) {
         switch (message.type) {
             case 'template':
                 m.templateButtonReplyMessage = {
                     selectedDisplayText: message.buttonReply.displayText,
                     selectedId: message.buttonReply.id,
-                    selectedIndex: message.buttonReply.index
+                    selectedIndex: message.buttonReply.index,
+                    selectedCarouselCardIndex: message.buttonReply.carouselCardIndex
                 };
                 break;
             case 'plain':
@@ -388,7 +517,7 @@ export const generateWAMessageContent = async (message, options) => {
                 break;
         }
     }
-    else if (hasOptionalProperty(message, 'ptv') && message.ptv) {
+    else if (hasOptionalProperty(message, 'ptv') && message.ptv && !(options.jid && isJidNewsletter(options.jid))) {
         const { videoMessage } = await prepareWAMessageMedia({ video: message.video }, options);
         m.ptvMessage = videoMessage;
     }
@@ -428,6 +557,13 @@ export const generateWAMessageContent = async (message, options) => {
         m.eventMessage.extraGuestsAllowed = message.event.extraGuestsAllowed;
         m.eventMessage.isScheduleCall = message.event.isScheduleCall ?? false;
         m.eventMessage.location = message.event.location;
+        if (message.event.reminderOffsetSec !== undefined) {
+            if (!Number.isInteger(message.event.reminderOffsetSec) || message.event.reminderOffsetSec < 0) {
+                throw new Boom('event.reminderOffsetSec must be a whole number of seconds, 0 or more', { statusCode: 400 });
+            }
+            m.eventMessage.hasReminder = true;
+            m.eventMessage.reminderOffsetSec = message.event.reminderOffsetSec;
+        }
     }
     else if (hasNonNullishProperty(message, 'poll')) {
         (_a = message.poll).selectableCount || (_a.selectableCount = 0);
@@ -444,18 +580,34 @@ export const generateWAMessageContent = async (message, options) => {
             // encKey
             messageSecret: message.poll.messageSecret || randomBytes(32)
         };
+        const { contentType, optionImageHashes } = message.poll;
+        if ((contentType === 'IMAGE' || optionImageHashes) &&
+            (contentType !== 'IMAGE' ||
+                optionImageHashes?.length !== message.poll.values.length ||
+                message.poll.values.some((_, index) => optionImageHashes[index]?.length !== 32))) {
+            throw new Boom('Provide one SHA-256 image digest per image poll option', { statusCode: 400 });
+        }
         const pollCreationMessage = {
             name: message.poll.name,
             selectableOptionsCount: message.poll.selectableCount,
-            options: message.poll.values.map(optionName => ({ optionName }))
+            pollContentType: contentType && proto.Message.PollContentType[contentType],
+            options: message.poll.values.map((optionName, index) => {
+                const imageHash = optionImageHashes?.[index];
+                if (!imageHash)
+                    return { optionName };
+                // WhatsApp matches the option against the child's fileSha256 using this hash.
+                const nameHash = sha256(Buffer.from(optionName)).toString('hex');
+                const optionHash = sha256(Buffer.from(nameHash + Buffer.from(imageHash).toString('base64'))).toString('hex');
+                return { optionName, optionHash };
+            })
         };
         if (message.poll.toAnnouncementGroup) {
             // poll v2 is for community announcement groups (single select and multiple)
             m.pollCreationMessageV2 = pollCreationMessage;
         }
         else {
-            if (message.poll.selectableCount === 1) {
-                //poll v3 is for single select polls
+            if (message.poll.selectableCount === 1 || contentType === 'IMAGE') {
+                // WA Web uses v3 for single-select and image polls.
                 m.pollCreationMessageV3 = pollCreationMessage;
             }
             else {
@@ -478,6 +630,9 @@ export const generateWAMessageContent = async (message, options) => {
     else if (hasNonNullishProperty(message, 'requestPhoneNumber')) {
         m.requestPhoneNumberMessage = {};
     }
+    else if (hasNonNullishProperty(message, 'requestLocation')) {
+        m.requestLocationMessage = {};
+    }
     else if (hasNonNullishProperty(message, 'limitSharing')) {
         m.protocolMessage = {
             type: proto.Message.ProtocolMessage.Type.LIMIT_SHARING,
@@ -489,6 +644,29 @@ export const generateWAMessageContent = async (message, options) => {
             }
         };
     }
+    else if (hasNonNullishProperty(message, 'stickerPack')) {
+        m.stickerPackMessage = await prepareStickerPackMessage(message.stickerPack, options);
+    }
+    else if (hasNonNullishProperty(message, 'sticker') && message.sound) {
+        const { sound, ...sticker } = message;
+        if (!canCarryStickerSound(options.jid)) {
+            throw new Boom('Stickers with sound cannot be sent to channels, statuses or bots', { statusCode: 400 });
+        }
+        const { audio, ...soundInfo } = await readStickerSound(sound, options.options);
+        const [prepared, { audioMessage }] = await Promise.all([
+            prepareWAMessageMedia(sticker, options),
+            prepareWAMessageMedia({ audio, ...soundInfo }, options)
+        ]);
+        prepared.stickerMessage.audioMessage = audioMessage;
+        m = prepared;
+    }
+    else if (hasNonNullishProperty(message, 'addPollOption')) {
+        // needs the poll secret and sender JIDs, which only the socket resolves
+        throw new Boom('addPollOption can only be sent through sendMessage', { statusCode: 400 });
+    }
+    else if (hasNonNullishProperty(message, 'pollVote') || hasNonNullishProperty(message, 'eventResponse')) {
+        throw new Boom('pollVote and eventResponse can only be sent through sendMessage', { statusCode: 400 });
+    }
     else {
         m = await prepareWAMessageMedia(message, options);
     }
@@ -497,8 +675,9 @@ export const generateWAMessageContent = async (message, options) => {
     }
     if ((hasOptionalProperty(message, 'mentions') && message.mentions?.length) ||
         (hasOptionalProperty(message, 'mentionAll') && message.mentionAll)) {
-        const messageType = Object.keys(m)[0];
-        const key = m[messageType];
+        const target = m.documentWithCaptionMessage?.message ?? m;
+        const messageType = Object.keys(target)[0];
+        const key = target[messageType];
         if (key && 'contextInfo' in key) {
             key.contextInfo = key.contextInfo || {};
             if (message.mentions?.length) {
@@ -526,8 +705,9 @@ export const generateWAMessageContent = async (message, options) => {
         };
     }
     if (hasOptionalProperty(message, 'contextInfo') && !!message.contextInfo) {
-        const messageType = Object.keys(m)[0];
-        const key = m[messageType];
+        const target = m.documentWithCaptionMessage?.message ?? m;
+        const messageType = Object.keys(target)[0];
+        const key = target[messageType];
         if ('contextInfo' in key && !!key.contextInfo) {
             key.contextInfo = { ...key.contextInfo, ...message.contextInfo };
         }
@@ -535,6 +715,11 @@ export const generateWAMessageContent = async (message, options) => {
             key.contextInfo = message.contextInfo;
         }
     }
+    if (m.stickerMessage?.audioMessage && !canCarryStickerSound(options.jid)) {
+        // only a forward gets here; WA Web forwards the sticker without its sound
+        delete m.stickerMessage.audioMessage;
+    }
+    m = wrapSoundSticker(m);
     if (hasOptionalProperty(message, 'albumParentKey') && !!message.albumParentKey) {
         m.messageContextInfo = {
             ...m.messageContextInfo,
@@ -559,29 +744,53 @@ export const generateWAMessageFromContent = (jid, message, options) => {
         options.timestamp = new Date();
     }
     const innerMessage = normalizeMessageContent(message);
-    const key = getContentType(innerMessage);
     const timestamp = unixTimestampSeconds(options.timestamp);
     const { quoted, userJid } = options;
-    if (quoted && !isJidNewsletter(jid)) {
-        const participant = quoted.key.fromMe
-            ? userJid // TODO: Add support for LIDs
-            : quoted.participant || quoted.key.participant || quoted.key.remoteJid;
+    const isNewsletter = isJidNewsletter(jid);
+    const quotedChat = quoted?.key.remoteJid;
+    // WA Web only lets a channel post quote the same channel, so a quote from another chat is left out
+    const canQuote = !isNewsletter || !quotedChat || jidNormalizedUser(quotedChat) === jidNormalizedUser(jid);
+    // plain text has nowhere to carry the quote, so send it as extended text like sendMessage does
+    if (quoted && canQuote && typeof innerMessage.conversation === 'string') {
+        innerMessage.extendedTextMessage = { text: innerMessage.conversation };
+        delete innerMessage.conversation;
+    }
+    const key = getContentType(innerMessage);
+    if (quoted && canQuote) {
+        // WAWebMsgModelUtils.getQuotedParticipantForContextInfo sets participant to the channel JID for channel posts,
+        // and WAWebNewsletterSendMsgActionUtils.validateMsgDataForMsgSend rejects any other participant.
+        const participant = isNewsletter
+            ? jid
+            : isJidNewsletter(quotedChat ?? undefined)
+                ? quotedChat
+                : quoted.key.fromMe
+                    ? userJid // TODO: Add support for LIDs
+                    : quoted.participant || quoted.key.participant || quoted.key.remoteJid;
         let quotedMsg = normalizeMessageContent(quoted.message);
         const msgType = getContentType(quotedMsg);
         // strip any redundant properties
         quotedMsg = proto.Message.create({ [msgType]: quotedMsg[msgType] });
+        // copy the quoted payload so stripping its context leaves the caller's message as it was
         const quotedContent = quotedMsg[msgType];
         if (typeof quotedContent === 'object' && quotedContent && 'contextInfo' in quotedContent) {
-            delete quotedContent.contextInfo;
+            const copy = { ...quotedContent };
+            delete copy.contextInfo;
+            quotedMsg = proto.Message.create({ [msgType]: copy });
+        }
+        // WA Web quotes a sound sticker without its sound (WAWebStickersGenerateStickerMessageProto)
+        if (quotedMsg.stickerMessage?.audioMessage) {
+            quotedMsg.stickerMessage = { ...quotedMsg.stickerMessage, audioMessage: undefined };
         }
         const contextInfo = ('contextInfo' in innerMessage[key] && innerMessage[key]?.contextInfo) || {};
         contextInfo.participant = jidNormalizedUser(participant);
         contextInfo.stanzaId = quoted.key.id;
         contextInfo.quotedMessage = quotedMsg;
-        // if a participant is quoted, then it must be a group
-        // hence, remoteJid of group must also be entered
-        if (jid !== quoted.key.remoteJid) {
-            contextInfo.remoteJid = quoted.key.remoteJid;
+        // WAWebMsgModel.msgContextInfo only sets remoteJid when the quote comes from another chat
+        // (a group or status quoted in a private reply). A device suffix or the LID/PN alias of
+        // the same 1:1 chat is not another chat, and mobile clients drop the quote when it is set.
+        const isSameChat = [quotedChat, quoted.key.remoteJidAlt].some(chat => !!chat && jidNormalizedUser(chat) === jidNormalizedUser(jid));
+        if (quotedChat && !isSameChat) {
+            contextInfo.remoteJid = quotedChat;
         }
         if (contextInfo && innerMessage[key]) {
             /* @ts-ignore */
@@ -604,6 +813,14 @@ export const generateWAMessageFromContent = (jid, message, options) => {
             //ephemeralSettingTimestamp: options.ephemeralOptions.eph_setting_ts?.toString()
         };
     }
+    // an already wrapped post (e.g. a stored one being regenerated) is still a post, not an addon
+    const isGroupStatusPost = !!options.groupStatus && (hasGroupStatusWrapper(message) || !isGroupStatusAddon(message));
+    if (options.groupStatus) {
+        if (!isJidGroup(jid)) {
+            throw new Boom('Group statuses can only be sent to a group', { statusCode: 400 });
+        }
+        message = wrapGroupStatusMessage(message);
+    }
     message = WAProto.Message.create(message);
     const messageJSON = {
         key: {
@@ -617,7 +834,11 @@ export const generateWAMessageFromContent = (jid, message, options) => {
         participant: isJidGroup(jid) || isJidStatusBroadcast(jid) ? userJid : undefined, // TODO: Add support for LIDs
         status: WAMessageStatus.PENDING
     };
-    return WAProto.WebMessageInfo.fromObject(messageJSON);
+    const fullMessage = WAProto.WebMessageInfo.fromObject(messageJSON);
+    if (isGroupStatusPost) {
+        fullMessage.isGroupStatus = true;
+    }
+    return fullMessage;
 };
 export const generateWAMessage = async (jid, content, options) => {
     // ensure msg ID is with every log
@@ -660,8 +881,11 @@ export const normalizeMessageContent = (content) => {
             message?.viewOnceMessageV2Extension ||
             message?.editedMessage ||
             message?.associatedChildMessage ||
+            message?.pollCreationOptionImageMessage ||
             message?.groupStatusMessage ||
-            message?.groupStatusMessageV2);
+            message?.groupStatusMessageV2 ||
+            // sound stickers: a stickerMessage carrying an audioMessage, wrapped so older clients skip it
+            message?.audioStickerMessage);
     }
 };
 /**
@@ -700,6 +924,17 @@ export const extractMessageContent = (content) => {
     }
     if (content?.templateMessage?.fourRowTemplate) {
         return extractFromTemplateMessage(content?.templateMessage?.fourRowTemplate);
+    }
+    // reply buttons and native flow carry their media in the interactive header
+    const header = content?.interactiveMessage?.header;
+    if (header?.imageMessage) {
+        return { imageMessage: header.imageMessage };
+    }
+    else if (header?.videoMessage) {
+        return { videoMessage: header.videoMessage };
+    }
+    else if (header?.documentMessage) {
+        return { documentMessage: header.documentMessage };
     }
     return content;
 };
@@ -760,9 +995,11 @@ export function getAggregateVotesInPollMessage({ message, pollUpdates }, meId) {
     const opts = message?.pollCreationMessage?.options ||
         message?.pollCreationMessageV2?.options ||
         message?.pollCreationMessageV3?.options ||
+        message?.pollCreationMessageV5?.options ||
+        message?.pollCreationMessageV6?.options ||
         [];
     const voteHashMap = opts.reduce((acc, opt) => {
-        const hash = sha256(Buffer.from(opt.optionName || '')).toString();
+        const hash = sha256(Buffer.from(opt.optionName || '')).toString('base64');
         acc[hash] = {
             name: opt.optionName || '',
             voters: []
@@ -775,7 +1012,7 @@ export function getAggregateVotesInPollMessage({ message, pollUpdates }, meId) {
             continue;
         }
         for (const option of vote.selectedOptions || []) {
-            const hash = option.toString();
+            const hash = Buffer.from(option).toString('base64');
             let data = voteHashMap[hash];
             if (!data) {
                 voteHashMap[hash] = {
@@ -789,6 +1026,11 @@ export function getAggregateVotesInPollMessage({ message, pollUpdates }, meId) {
     }
     return Object.values(voteHashMap);
 }
+const EVENT_RESPONSE_NAMES = {
+    [proto.Message.EventResponseMessage.EventResponseType.GOING]: 'GOING',
+    [proto.Message.EventResponseMessage.EventResponseType.NOT_GOING]: 'NOT_GOING',
+    [proto.Message.EventResponseMessage.EventResponseType.MAYBE]: 'MAYBE'
+};
 /**
  * Aggregates all event responses in an event message.
  * @param msg the event creation message
@@ -796,18 +1038,18 @@ export function getAggregateVotesInPollMessage({ message, pollUpdates }, meId) {
  * @returns A list of response types & their responders
  */
 export function getAggregateResponsesInEventMessage({ eventResponses }, meId) {
-    const responseTypes = ['GOING', 'NOT_GOING', 'MAYBE'];
     const responseMap = {};
-    for (const type of responseTypes) {
+    for (const type of Object.values(EVENT_RESPONSE_NAMES)) {
         responseMap[type] = {
             response: type,
             responders: []
         };
     }
-    for (const update of eventResponses || []) {
-        const responseType = update.eventResponse || 'UNKNOWN';
-        if (responseType !== 'UNKNOWN' && responseMap[responseType]) {
-            responseMap[responseType].responders.push(getKeyAuthor(update.eventResponseMessageKey, meId));
+    for (const update of (eventResponses || [])) {
+        const responseType = (update.response ?? update.eventResponseMessage)?.response;
+        const name = responseType === null || responseType === undefined ? undefined : EVENT_RESPONSE_NAMES[responseType];
+        if (name) {
+            responseMap[name].responders.push(getKeyAuthor(update.eventResponseMessageKey, meId));
         }
     }
     return Object.values(responseMap);
@@ -836,9 +1078,9 @@ const REUPLOAD_REQUIRED_STATUS = [410, 404];
  */
 export const downloadMediaMessage = async (message, type, options, ctx) => {
     const result = await downloadMsg().catch(async (error) => {
-        if (ctx &&
-            typeof error?.status === 'number' && // treat errors with status as HTTP failures requiring reupload
-            REUPLOAD_REQUIRED_STATUS.includes(error.status)) {
+        // the media fetch throws a Boom, which carries the HTTP status on output.statusCode
+        const status = error?.output?.statusCode ?? error?.status;
+        if (ctx && typeof status === 'number' && REUPLOAD_REQUIRED_STATUS.includes(status)) {
             ctx.logger.info({ key: message.key }, 'sending reupload media request...');
             // request reupload
             message = await ctx.reuploadRequest(message);
@@ -856,11 +1098,17 @@ export const downloadMediaMessage = async (message, type, options, ctx) => {
         const contentType = getContentType(mContent);
         let mediaType = contentType?.replace('Message', '');
         const media = mContent[contentType];
-        if (!media || typeof media !== 'object' || (!('url' in media) && !('thumbnailDirectPath' in media))) {
+        let download;
+        const stickerPack = contentType === 'stickerPackMessage' ? mContent.stickerPackMessage : undefined;
+        if (stickerPack) {
+            // the pack's ZIP has only a directPath; its thumbnail shares the media key but has its own HKDF info
+            download = stickerPack;
+            mediaType = 'sticker-pack';
+        }
+        else if (!media || typeof media !== 'object' || (!('url' in media) && !('thumbnailDirectPath' in media))) {
             throw new Boom(`"${contentType}" message is not a media message`);
         }
-        let download;
-        if ('thumbnailDirectPath' in media && !('url' in media)) {
+        else if ('thumbnailDirectPath' in media && !('url' in media)) {
             download = {
                 directPath: media.thumbnailDirectPath,
                 mediaKey: media.mediaKey

@@ -4,7 +4,7 @@ import { expect, test } from 'vitest';
 // @ts-ignore engine JS module
 import { makeSignalRepository } from '../../src/engine/Signal/repository.js';
 // @ts-ignore engine JS module
-import { initAuthCreds } from '../../src/engine/Utils/auth-utils.js';
+import { addTransactionCapability, initAuthCreds } from '../../src/engine/Utils/auth-utils.js';
 // @ts-ignore engine JS module
 import { Curve, generateSignalPubKey } from '../../src/engine/Utils/crypto.js';
 
@@ -28,16 +28,18 @@ function memoryKeys() {
         }
       }
     },
-    transaction: async (fn: () => Promise<any>) => fn(),
   };
 }
+
+/** The same transactions the engine puts on top of a session's storage. */
+const transactional = (keys: any) => addTransactionCapability(keys, logger, { maxCommitRetries: 1, delayBetweenTriesMs: 0 });
 
 function device(user: string) {
   const creds = initAuthCreds();
   const keys = memoryKeys();
   const preKey = Curve.generateKeyPair();
   keys.data['pre-key'] = { '1': preKey };
-  const repo = makeSignalRepository({ creds, keys }, logger);
+  const repo = makeSignalRepository({ creds, keys: transactional(keys) }, logger);
   const bundle = () => ({
     registrationId: creds.registrationId,
     identityKey: generateSignalPubKey(creds.signedIdentityKey.public),
@@ -97,7 +99,7 @@ test('a corrupt session record is logged and treated as no session', async () =>
   const bob = device('5491100000002');
   const warnings: unknown[][] = [];
   const watched: any = { ...logger, warn: (...args: unknown[]) => warnings.push(args), child: () => watched };
-  const repo = makeSignalRepository({ creds: alice.creds, keys: alice.keys }, watched);
+  const repo = makeSignalRepository({ creds: alice.creds, keys: transactional(alice.keys) }, watched);
   await repo.injectE2ESession({ jid: bob.jid, session: bob.bundle() });
   expect((await repo.validateSession(bob.jid)).exists).toBe(true);
 

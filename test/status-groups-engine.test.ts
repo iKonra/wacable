@@ -3,8 +3,8 @@
  * goes on the wire, and whether another account's engine can read it.
  */
 import { createHash } from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import { expect, test, vi } from 'vitest';
+import { account, logger, stubSocket, type Account } from './engine-harness';
 import vectors from './fixtures/sealed-baileys-7.3.0.json';
 
 const state = vi.hoisted(() => ({ sock: null as any }));
@@ -12,12 +12,6 @@ vi.mock('../src/engine/Socket/socket.js', () => ({ makeSocket: () => state.sock 
 
 // @ts-ignore engine JS module
 const { makeMessagesSocket } = await import('../src/engine/Socket/messages-send.js');
-// @ts-ignore engine JS module
-const { makeSignalRepository } = await import('../src/engine/Signal/repository.js');
-// @ts-ignore engine JS module
-const { initAuthCreds } = await import('../src/engine/Utils/auth-utils.js');
-// @ts-ignore engine JS module
-const { Curve, generateSignalPubKey, encodeBigEndian } = await import('../src/engine/Utils/index.js');
 // @ts-ignore engine JS module
 const { decryptMessageNode } = await import('../src/engine/Utils/decode-wa-message.js');
 // @ts-ignore engine JS module
@@ -28,73 +22,16 @@ const { openAnswer, toCreatedGroup } = await import('../src/transport/native');
 const { openScheduledMessage } = await import('../src/engine/Utils/scheduled-messages.js');
 const { toStatus, toStatusDeleted } = await import('../src/line/statuses');
 
-const logger: any = { trace() {}, debug() {}, info() {}, warn() {}, error() {}, child() { return logger; } };
 const STATUS = 'status@broadcast';
 
-function memoryKeys() {
-  const data: Record<string, Record<string, any>> = {};
-  return {
-    get: async (type: string, ids: string[]) => Object.fromEntries(ids.filter((id) => data[type]?.[id] != null).map((id) => [id, data[type]![id]])),
-    set: async (update: Record<string, Record<string, any>>) => {
-      for (const [type, items] of Object.entries(update)) for (const [id, v] of Object.entries(items)) (data[type] ??= {})[id] = v;
-    },
-    transaction: async (fn: () => Promise<any>) => fn()
-  };
-}
-
-/** One device: its engine-side keys and the bundle the server hands out for it. */
-function account(phone: string, lid: string, device = 0) {
-  const creds: any = initAuthCreds();
-  const suffix = device ? `:${device}` : '';
-  creds.me = { id: `${phone}${suffix}@s.whatsapp.net`, lid: `${lid}${suffix}@lid` };
-  creds.account = { details: Buffer.from('d'), accountSignatureKey: Buffer.alloc(32), accountSignature: Buffer.alloc(64), deviceSignature: Buffer.alloc(64) };
-  const keys = memoryKeys();
-  const preKey = Curve.generateKeyPair();
-  void keys.set({ 'pre-key': { 1: preKey } });
-  const node = (tag: string, content: unknown) => ({ tag, attrs: {}, content });
-  const bundle = (jid: string) => ({
-    tag: 'user', attrs: { jid }, content: [
-      node('registration', encodeBigEndian(creds.registrationId)),
-      node('identity', creds.signedIdentityKey.public),
-      node('skey', [node('id', encodeBigEndian(creds.signedPreKey.keyId, 3)), node('value', creds.signedPreKey.keyPair.public), node('signature', creds.signedPreKey.signature)]),
-      node('key', [node('id', encodeBigEndian(1, 3)), node('value', preKey.public)])
-    ]
-  });
-  return { phone, lid, pn: `${phone}@s.whatsapp.net`, creds, keys, bundle, repo: makeSignalRepository({ creds, keys }, logger) };
-}
-
-function server(me: ReturnType<typeof account>, others: ReturnType<typeof account>[]) {
-  const sent: any[] = [], queries: any[] = [];
-  const answers: Record<string, any> = {};
-  const byUser = new Map(others.flatMap((o) => [[o.phone, o], [o.lid, o]] as const));
-  state.sock = {
-    ev: Object.assign(new EventEmitter(), { createBufferedFunction: (fn: unknown) => fn }),
-    ws: new EventEmitter(),
-    authState: { creds: me.creds, keys: me.keys },
-    signalRepository: me.repo,
-    user: me.creds.me,
-    serverProps: {},
-    registerSocketEndHandler: () => {},
-    generateMessageTag: () => 'tag',
-    sendNode: async (n: any) => { sent.push(n); },
-    executeUSyncQuery: async (q: any) => ({
-      list: q.users.map((u: any) => byUser.get(u.id.split('@')[0])).filter(Boolean)
-        .map((o: any) => ({ id: o.pn, lid: `${o.lid}@lid`, devices: { deviceList: [{ id: 0 }] } }))
-    }),
-    query: async (n: any) => {
-      queries.push(n);
-      if (n.attrs.xmlns === 'encrypt') {
-        return { tag: 'iq', attrs: {}, content: [{ tag: 'list', attrs: {}, content: n.content[0].content.map(({ attrs }: any) => byUser.get(attrs.jid.split('@')[0])!.bundle(attrs.jid)) }] };
-      }
-      return answers[n.content[0].tag];
-    }
-  };
-  const sock = makeMessagesSocket({ ...DEFAULT_CONNECTION_CONFIG, logger });
-  return { sock, sent, queries, answers };
+function server(me: Account, others: Account[]) {
+  const net = stubSocket(me, others);
+  state.sock = net.sock;
+  return { ...net, sock: makeMessagesSocket({ ...DEFAULT_CONNECTION_CONFIG, logger }, net.acks) };
 }
 
 /** What the server delivers to one recipient of a broadcast stanza. */
-function deliver(stanza: any, from: ReturnType<typeof account>, to: ReturnType<typeof account>) {
+function deliver(stanza: any, from: Account, to: Account) {
   const mine = stanza.content.find((n: any) => n.tag === 'participants').content.find((n: any) => n.attrs.jid === to.pn);
   return {
     tag: 'message',
@@ -103,14 +40,14 @@ function deliver(stanza: any, from: ReturnType<typeof account>, to: ReturnType<t
   };
 }
 
-async function read(node: any, by: ReturnType<typeof account>): Promise<any> {
+async function read(node: any, by: Account): Promise<any> {
   const { fullMessage, decrypt } = decryptMessageNode(node, by.creds.me.id, by.creds.me.lid, by.repo, logger);
   await decrypt();
   return fullMessage;
 }
 
 /** What the server delivers to one person in a private chat. */
-function deliverPrivate(stanza: any, from: ReturnType<typeof account>, to: ReturnType<typeof account>) {
+function deliverPrivate(stanza: any, from: Account, to: Account) {
   const mine = stanza.content.find((n: any) => n.tag === 'participants').content.find((n: any) => n.attrs.jid.split('@')[0] === to.phone || n.attrs.jid.split('@')[0] === to.lid);
   return { tag: 'message', attrs: { from: from.pn, sender_lid: `${from.lid}@lid`, id: stanza.attrs.id, t: '1766400000', type: stanza.attrs.type, notify: 'Bot' }, content: mine.content };
 }
@@ -261,7 +198,7 @@ test('username lookup: found, needs a key, nobody', async () => {
   const { sock, queries, answers } = server(account('5491100000009', '900', 5), []);
   const user = (attrs: any, contact: any) => ({ tag: 'iq', attrs: {}, content: [{ tag: 'usync', attrs: {}, content: [{ tag: 'list', attrs: {}, content: [{ tag: 'user', attrs, content: [{ tag: 'contact', attrs: contact }] }] }] }] });
   answers.usync = user({ jid: '100@lid' }, { type: 'in' });
-  expect(await sock.resolveUsername('ana', '1234')).toEqual({ lid: '100@lid' });
+  expect(await sock.resolveUsername('ana', { key: '1234' })).toEqual({ lid: '100@lid', username: 'ana' });
   const [query, list] = queries.at(-1).content[0].content;
   expect(query.content).toEqual([{ tag: 'contact', attrs: { addressing_mode: 'lid' } }]);
   expect(list.content[0].content).toEqual([{ tag: 'contact', attrs: { username: 'ana', pin: '1234' } }]);

@@ -10,8 +10,10 @@ import { aesDecryptGCM, aesEncryptGCM } from './crypto.js';
 import { normalizeMessageContent } from './messages.js';
 const NO_AAD = new Uint8Array(0);
 const SCHEDULABLE = new Set(['conversation', 'extendedTextMessage', 'imageMessage', 'videoMessage']);
-/** WAWebProtobufsE2E ProtocolMessage.Type.MESSAGE_UNSCHEDULE: newer than the bundled enum */
+/** WAWebProtobufsE2E ProtocolMessage.Type.MESSAGE_UNSCHEDULE */
 export const MESSAGE_UNSCHEDULE = 32;
+/** The chat already has as many scheduled messages as WhatsApp allows. */
+export const SCHEDULED_MESSAGE_LIMIT_NACK_CODE = 419;
 export const sealScheduledMessage = (message) => {
     const content = normalizeMessageContent(message);
     const kinds = Object.keys(content || {}).filter(k => k !== 'messageContextInfo' && content[k] !== null && content[k] !== undefined);

@@ -21,7 +21,8 @@ vi.mock('../src/engine/Socket/socket.js', () => ({
         getPNForLID: async (lid: string) => (lid === LID ? PN : null)
       }
     },
-    registerSocketEndHandler: () => {}
+    registerSocketEndHandler: () => {},
+    registerConnectionEndHandler: () => {}
   })
 }));
 

@@ -8,6 +8,7 @@ import { beforeEach, expect, test, vi } from 'vitest';
 const state = vi.hoisted(() => ({ ev: null as any, ws: null as any, lookup: null as any }));
 
 vi.mock('../src/engine/Socket/messages-send.js', () => ({
+  messageAckKey: (jid: string, id: string) => `${jid}|${id}`,
   makeMessagesSocket: () => ({
     ev: state.ev,
     ws: state.ws,
@@ -19,6 +20,7 @@ vi.mock('../src/engine/Socket/messages-send.js', () => ({
     issuePrivacyTokens: async () => ({ tag: 'iq', attrs: {} }),
     fetchAccountReachoutTimelock: () => state.lookup(),
     registerSocketEndHandler: () => {},
+    registerConnectionEndHandler: () => {},
     onUnexpectedError: (err: unknown) => { throw err; }
   })
 }));

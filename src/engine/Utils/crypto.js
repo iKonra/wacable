@@ -50,7 +50,8 @@ export function aesEncryptGCM(plaintext, key, iv, additionalData) {
  * where the auth tag is suffixed to the ciphertext
  * */
 export function aesDecryptGCM(ciphertext, key, iv, additionalData) {
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    // without a fixed length Node accepts a cut tag, which is easier to forge
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: GCM_TAG_LENGTH });
     // decrypt additional adata
     const enc = ciphertext.slice(0, ciphertext.length - GCM_TAG_LENGTH);
     const tag = ciphertext.slice(ciphertext.length - GCM_TAG_LENGTH);

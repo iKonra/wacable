@@ -49,6 +49,8 @@ export interface MessagesUpsert {
 export interface KeyStore {
   get(type: string, ids: string[]): Promise<Record<string, any>>;
   set(data: Record<string, Record<string, any>>): Promise<void>;
+  /** the stored ids of a type; without it, sessions paired years ago move to the new id format one by one */
+  listIds?(type: string): AsyncIterable<string>;
 }
 
 export interface AuthState {
@@ -80,7 +82,8 @@ export interface ConnectOptions {
   agent: Agent | null;
   /** WA Web version to announce */
   version?: WaVersion;
-  getMessage: (key: MessageKey) => Promise<Record<string, any> | undefined>;
+  /** a recent message; with `own`, only if this account sent it (what re-send requests must use) */
+  getMessage: (key: MessageKey, opts?: { own?: boolean }) => Promise<Record<string, any> | undefined>;
   /** decrypt-retry counters, alive across reconnects */
   retryCache: RetryCache;
   /** silence after which the transport may drop the socket */

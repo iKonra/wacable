@@ -35,6 +35,30 @@ const estimateSize = (node) => {
     }
     return 128;
 };
+const AD_JID_SERVERS = new Set(['s.whatsapp.net', 'lid', 'hosted', 'hosted.lid']);
+/** 0 to 255, no sign, spaces or leading zeros. */
+const AD_DEVICE = /^(?:0|[1-9]\d{0,2})$/;
+/**
+ * The parts of a JID, only when its compact form reads back as the same text.
+ * Anything else that merely looks like one (a name with an @, a device above
+ * 255) goes as plain text instead of arriving changed.
+ */
+const losslessJid = (str) => {
+    const at = str.indexOf('@');
+    if (at < 0) {
+        return undefined;
+    }
+    const jid = jidDecode(str);
+    if (!jid?.server || str.indexOf('@', at + 1) !== -1) {
+        return undefined;
+    }
+    if (jid.device === undefined) {
+        return `${jid.user}@${jid.server}` === str ? jid : undefined;
+    }
+    const parts = str.slice(0, at).split(':');
+    const readsBack = AD_JID_SERVERS.has(jid.server) && parts.length === 2 && !parts[0].includes('_') && AD_DEVICE.test(parts[1]) && jid.device <= 255;
+    return readsBack ? jid : undefined;
+};
 class Writer {
     constructor(size) {
         this.buf = Buffer.allocUnsafe(size);
@@ -231,7 +255,7 @@ const writeString = (w, TAGS, tokens, str) => {
         writePackedBytes(w, TAGS, str, false);
     }
     else {
-        const decodedJid = jidDecode(str);
+        const decodedJid = losslessJid(str);
         if (decodedJid) {
             writeJid(w, TAGS, tokens, decodedJid);
         }

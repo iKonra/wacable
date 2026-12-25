@@ -16,6 +16,9 @@ export var XWAPaths;
     XWAPaths["xwa2_newsletter_delete_v2"] = "xwa2_newsletter_delete_v2";
     XWAPaths["xwa2_fetch_account_reachout_timelock"] = "xwa2_fetch_account_reachout_timelock";
     XWAPaths["xwa2_message_capping_info"] = "xwa2_message_capping_info";
+    XWAPaths["xwa2_group_update_property"] = "xwa2_group_update_property";
+    XWAPaths["xwa_product_catalog_get_product_catalog"] = "xwa_product_catalog_get_product_catalog";
+    XWAPaths["xwa_product_catalog_get_collections"] = "xwa_product_catalog_get_collections";
 })(XWAPaths || (XWAPaths = {}));
 export var QueryIds;
 (function (QueryIds) {
@@ -33,4 +36,24 @@ export var QueryIds;
     QueryIds["DELETE"] = "30062808666639665";
     QueryIds["REACHOUT_TIMELOCK"] = "23983697327930364";
     QueryIds["MESSAGE_CAPPING_INFO"] = "24503548349331633";
+    /** WAWebMexUpdateGroupPropertyJobMutation */
+    QueryIds["GROUP_UPDATE_PROPERTY"] = "9418211574894172";
+    /** WAWebMexGetUsernameJobQuery */
+    QueryIds["USERNAME_GET"] = "25347099718279209";
+    /** WAWebMexSetUsernameJobMutation */
+    QueryIds["USERNAME_SET"] = "25757341163897635";
+    /** WAWebMexUsernameAvailabilityQuery */
+    QueryIds["USERNAME_CHECK"] = "26122779627399568";
+    /** WAWebMexSetUsernameKeyJobMutation */
+    QueryIds["USERNAME_KEY_SET"] = "9749436995157074";
+    /** WAWebQueryCatalogQuery */
+    QueryIds["CATALOG"] = "29516483177936279";
+    /** WAWebQueryProductCollectionsQuery */
+    QueryIds["CATALOG_COLLECTIONS"] = "29398139243143451";
+    /** WAWebBizCatalogManagementAddProductMutation, sent to Facebook's GraphQL API */
+    QueryIds["CATALOG_ADD_PRODUCT"] = "24249359867999500";
+    /** WAWebBizCatalogManagementEditProductMutation, sent to Facebook's GraphQL API */
+    QueryIds["CATALOG_EDIT_PRODUCT"] = "9889773371084956";
+    /** WAWebBizCatalogManagementDeleteProductMutation, sent to Facebook's GraphQL API */
+    QueryIds["CATALOG_DELETE_PRODUCT"] = "9376108569185474";
 })(QueryIds || (QueryIds = {}));

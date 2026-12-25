@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'crypto';
 import { WacableError as Boom } from '../../util/errors.js';
+import { Mutex } from '../../util/mutex.js';
 import { proto } from '../WAProto/index.js';
 import { NOISE_MODE, WA_CERT_DETAILS } from '../Defaults/index.js';
 import { decodeBinaryNode } from '../WABinary/index.js';
@@ -48,6 +49,8 @@ export const makeNoiseHandler = ({ keyPair: { private: privateKey, public: publi
     let sentIntro = false;
     let inBytes = Buffer.alloc(0);
     let transport = null;
+    // One chunk at a time: frames reach the engine in the order they arrived.
+    const decodeMutex = new Mutex();
     let isWaitingForTransport = false;
     let pendingOnFrame = null;
     let introHeader;
@@ -96,18 +99,18 @@ export const makeNoiseHandler = ({ keyPair: { private: privateKey, public: publi
         decKey = read;
         counter = 0;
     };
-    const finishInit = async () => {
-        isWaitingForTransport = true;
+    const finishInit = () => decodeMutex.runExclusive(async () => {
         const [write, read] = localHKDF(new Uint8Array(0));
         transport = new TransportState(write, read);
         isWaitingForTransport = false;
         logger.trace('Noise handler transitioned to Transport state');
         if (pendingOnFrame) {
             logger.trace({ length: inBytes.length }, 'Flushing buffered frames after transport ready');
-            await processData(pendingOnFrame);
+            const onFrame = pendingOnFrame;
             pendingOnFrame = null;
+            await processData(onFrame);
         }
-    };
+    });
     const processData = async (onFrame) => {
         let size;
         while (true) {
@@ -137,6 +140,9 @@ export const makeNoiseHandler = ({ keyPair: { private: privateKey, public: publi
         mixIntoKey,
         finishInit,
         processHandshake: ({ serverHello }, noiseKey) => {
+            if (!serverHello?.ephemeral?.length || !serverHello.static?.length || !serverHello.payload?.length) {
+                throw new Boom('invalid noise server hello', { statusCode: 400 });
+            }
             authenticate(serverHello.ephemeral);
             mixIntoKey(Curve.sharedKey(privateKey, serverHello.ephemeral));
             const decStaticContent = decrypt(serverHello.static);
@@ -175,6 +181,9 @@ export const makeNoiseHandler = ({ keyPair: { private: privateKey, public: publi
             }
             const keyEnc = encrypt(noiseKey.public);
             mixIntoKey(Curve.sharedKey(noiseKey.private, serverHello.ephemeral));
+            // The server may answer before our own last handshake message is
+            // reported as sent: hold those frames until the transport keys exist.
+            isWaitingForTransport = true;
             return keyEnc;
         },
         encodeFrame: (data) => {
@@ -194,7 +203,7 @@ export const makeNoiseHandler = ({ keyPair: { private: privateKey, public: publi
             frame.set(data, introSize + 3);
             return frame;
         },
-        decodeFrame: async (newData, onFrame) => {
+        decodeFrame: (newData, onFrame) => decodeMutex.runExclusive(async () => {
             if (isWaitingForTransport) {
                 inBytes = Buffer.concat([inBytes, newData]);
                 pendingOnFrame = onFrame;
@@ -207,6 +216,6 @@ export const makeNoiseHandler = ({ keyPair: { private: privateKey, public: publi
                 inBytes = Buffer.concat([inBytes, newData]);
             }
             await processData(onFrame);
-        }
+        })
     };
 };

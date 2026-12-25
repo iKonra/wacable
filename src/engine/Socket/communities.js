@@ -4,6 +4,7 @@ import { generateMessageID, generateMessageIDV2, unixTimestampSeconds } from '..
 import logger from '../Utils/logger.js';
 import { getBinaryNodeChild, getBinaryNodeChildren, getBinaryNodeChildString, jidEncode, jidNormalizedUser } from '../WABinary/index.js';
 import { makeBusinessSocket } from './business.js';
+import { extractGroupMetadata } from './groups.js';
 export const makeCommunitiesSocket = (config) => {
     const sock = makeBusinessSocket(config);
     const { authState, ev, query, upsertMessage } = sock;
@@ -49,6 +50,17 @@ export const makeCommunitiesSocket = (config) => {
                     attrs: {},
                     content: [communityNode]
                 });
+                data[meta.id] = meta;
+            }
+        }
+        else {
+            // the server lists communities as <group> nodes carrying <parent/> inside <groups>
+            const groupsChild = getBinaryNodeChild(result, 'groups');
+            for (const groupNode of getBinaryNodeChildren(groupsChild, 'group')) {
+                if (!getBinaryNodeChild(groupNode, 'parent')) {
+                    continue;
+                }
+                const meta = extractCommunityMetadata({ tag: 'result', attrs: {}, content: [groupNode] });
                 data[meta.id] = meta;
             }
         }
@@ -387,6 +399,11 @@ export const makeCommunitiesSocket = (config) => {
 };
 export const extractCommunityMetadata = (result) => {
     const community = getBinaryNodeChild(result, 'community');
+    if (!community) {
+        // w:g2 answers community queries with a <group> node (with <parent/> for the community itself),
+        // the same shape as group metadata; that parser also surfaces <error> responses
+        return extractGroupMetadata(result);
+    }
     const descChild = getBinaryNodeChild(community, 'description');
     let desc;
     let descId;

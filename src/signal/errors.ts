@@ -21,3 +21,19 @@ export class MessageCounterError extends SessionError {
 export class PreKeyError extends SessionError {
   override name = 'PreKeyError';
 }
+
+export type DecryptFailure = 'NO_SESSION' | 'INVALID_KEY' | 'BAD_MAC' | 'FUTURE_MESSAGE' | 'INVALID_MESSAGE';
+
+/** Why a message could not be decrypted, in the terms WhatsApp's retry receipts use. Undefined when they have none. */
+export function decryptFailure(error: unknown): DecryptFailure | undefined {
+  // the error of the session that got furthest travels as the cause
+  for (let err = error as { message?: unknown; cause?: unknown } | undefined, depth = 0; err && depth < 5; err = err.cause as typeof err, depth++) {
+    const message = String(err.message ?? '');
+    if (/^No (session|open session|SenderKeyRecord)/.test(message)) return 'NO_SESSION';
+    if (message.startsWith('Invalid public key')) return 'INVALID_KEY';
+    if (message.startsWith('Bad MAC')) return 'BAD_MAC';
+    if (message.includes('into the future')) return 'FUTURE_MESSAGE';
+    if (/InvalidMessageException|^Invalid signature|too short|^Tried to decrypt/.test(message)) return 'INVALID_MESSAGE';
+  }
+  return undefined;
+}

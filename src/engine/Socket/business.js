@@ -1,11 +1,14 @@
+import { WacableError as Boom } from '../../util/errors.js';
+import { QueryIds, XWAPaths } from '../Types/index.js';
 import { getRawMediaUploadData } from '../Utils/index.js';
-import { parseCatalogNode, parseCollectionsNode, parseOrderDetailsNode, parseProductNode, toProductNode, uploadingNecessaryImagesOfProduct } from '../Utils/business.js';
+import { parseCatalogGraphQL, parseCollectionsGraphQL, parseOrderDetailsNode, parseProductGraphQL, toProductGraphQLInput, uploadingNecessaryImagesOfProduct } from '../Utils/business.js';
 import { jidNormalizedUser, S_WHATSAPP_NET } from '../WABinary/index.js';
-import { getBinaryNodeChild } from '../WABinary/generic-utils.js';
+import { makeBusinessGraphQLClient } from './business-graphql.js';
 import { makeMessagesRecvSocket } from './messages-recv.js';
+import { executeWMexQuery } from './mex.js';
 export const makeBusinessSocket = (config) => {
     const sock = makeMessagesRecvSocket(config);
-    const { authState, query, waUploadToServer } = sock;
+    const { authState, query, waUploadToServer, generateMessageTag, ws } = sock;
     const updateBussinesProfile = async (args) => {
         const node = [];
         const simpleFields = ['address', 'email', 'description'];
@@ -126,96 +129,41 @@ export const makeBusinessSocket = (config) => {
             ]
         });
     };
+    /** The catalog owner as WA Web addresses it (WAWebGetFormattedCatalogJid): the LID when known */
+    const catalogJid = (jid) => jidNormalizedUser(jid || authState.creds.me?.lid || authState.creds.me?.id);
+    /**
+     * Fetches a business's products with the GraphQL query WA Web uses (WAWebQueryCatalogQuery).
+     * The server no longer answers the old `w:biz:catalog` IQ, so it timed out.
+     */
     const getCatalog = async ({ jid, limit, cursor }) => {
-        jid = jid || authState.creds.me?.id;
-        jid = jidNormalizedUser(jid);
-        const queryParamNodes = [
-            {
-                tag: 'limit',
-                attrs: {},
-                content: Buffer.from((limit || 10).toString())
-            },
-            {
-                tag: 'width',
-                attrs: {},
-                content: Buffer.from('100')
-            },
-            {
-                tag: 'height',
-                attrs: {},
-                content: Buffer.from('100')
+        const response = await executeWMexQuery({
+            request: {
+                product_catalog: {
+                    jid: catalogJid(jid),
+                    allow_shop_source: 'ALLOWSHOPSOURCE_TRUE',
+                    width: '100',
+                    height: '100',
+                    limit: String(limit || 10),
+                    ...(cursor ? { after: cursor } : {})
+                }
             }
-        ];
-        if (cursor) {
-            queryParamNodes.push({
-                tag: 'after',
-                attrs: {},
-                content: cursor
-            });
-        }
-        const result = await query({
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'get',
-                xmlns: 'w:biz:catalog'
-            },
-            content: [
-                {
-                    tag: 'product_catalog',
-                    attrs: {
-                        jid,
-                        allow_shop_source: 'true'
-                    },
-                    content: queryParamNodes
-                }
-            ]
-        });
-        return parseCatalogNode(result);
+        }, QueryIds.CATALOG, XWAPaths.xwa_product_catalog_get_product_catalog, query, generateMessageTag);
+        return parseCatalogGraphQL(response);
     };
+    /** Fetches a business's collections with WA Web's GraphQL query (WAWebQueryProductCollectionsQuery) */
     const getCollections = async (jid, limit = 51) => {
-        jid = jid || authState.creds.me?.id;
-        jid = jidNormalizedUser(jid);
-        const result = await query({
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'get',
-                xmlns: 'w:biz:catalog',
-                smax_id: '35'
-            },
-            content: [
-                {
-                    tag: 'collections',
-                    attrs: {
-                        biz_jid: jid
-                    },
-                    content: [
-                        {
-                            tag: 'collection_limit',
-                            attrs: {},
-                            content: Buffer.from(limit.toString())
-                        },
-                        {
-                            tag: 'item_limit',
-                            attrs: {},
-                            content: Buffer.from(limit.toString())
-                        },
-                        {
-                            tag: 'width',
-                            attrs: {},
-                            content: Buffer.from('100')
-                        },
-                        {
-                            tag: 'height',
-                            attrs: {},
-                            content: Buffer.from('100')
-                        }
-                    ]
+        const response = await executeWMexQuery({
+            request: {
+                collections: {
+                    biz_jid: catalogJid(jid),
+                    collection_limit: String(limit),
+                    item_limit: String(limit),
+                    width: '100',
+                    height: '100'
                 }
-            ]
-        });
-        return parseCollectionsNode(result);
+            }
+        }, QueryIds.CATALOG_COLLECTIONS, XWAPaths.xwa_product_catalog_get_collections, query, generateMessageTag);
+        return parseCollectionsGraphQL(response);
     };
     const getOrderDetails = async (orderId, tokenBase64) => {
         const result = await query({
@@ -261,106 +209,58 @@ export const makeBusinessSocket = (config) => {
         });
         return parseOrderDetailsNode(result);
     };
+    const businessGraphQL = makeBusinessGraphQLClient({
+        query,
+        ws,
+        getMeId: () => authState.creds.me?.id,
+        logger: config.logger,
+        config
+    });
+    /** Image size WA Web asks the product mutations to return (as getCatalog does) */
+    const productImageDimensions = { width: 100, height: 100 };
+    const parseProductMutation = (product, root) => {
+        if (!product?.id) {
+            throw new Boom(`Unexpected ${root} response, product is missing`, { statusCode: 500 });
+        }
+        return parseProductGraphQL(product);
+    };
+    /** Edits a product with WAWebBizCatalogManagementEditProductMutation over Facebook's GraphQL API */
     const productUpdate = async (productId, update) => {
         update = await uploadingNecessaryImagesOfProduct(update, waUploadToServer);
-        const editNode = toProductNode(productId, update);
-        const result = await query({
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'set',
-                xmlns: 'w:biz:catalog'
-            },
-            content: [
-                {
-                    tag: 'product_catalog_edit',
-                    attrs: { v: '1' },
-                    content: [
-                        editNode,
-                        {
-                            tag: 'width',
-                            attrs: {},
-                            content: '100'
-                        },
-                        {
-                            tag: 'height',
-                            attrs: {},
-                            content: '100'
-                        }
-                    ]
-                }
-            ]
+        const response = await businessGraphQL.executeCatalogMutation(QueryIds.CATALOG_EDIT_PRODUCT, {
+            product: {
+                biz_jid: catalogJid(),
+                product_id: productId,
+                ...productImageDimensions,
+                product_info: toProductGraphQLInput(update)
+            }
         });
-        const productCatalogEditNode = getBinaryNodeChild(result, 'product_catalog_edit');
-        const productNode = getBinaryNodeChild(productCatalogEditNode, 'product');
-        return parseProductNode(productNode);
+        return parseProductMutation(response.xfb_whatsapp_catalog_edit_product?.product, 'xfb_whatsapp_catalog_edit_product');
     };
+    /** Adds a product with WAWebBizCatalogManagementAddProductMutation over Facebook's GraphQL API */
     const productCreate = async (create) => {
         // ensure isHidden is defined
         create.isHidden = !!create.isHidden;
         create = await uploadingNecessaryImagesOfProduct(create, waUploadToServer);
-        const createNode = toProductNode(undefined, create);
-        const result = await query({
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'set',
-                xmlns: 'w:biz:catalog'
-            },
-            content: [
-                {
-                    tag: 'product_catalog_add',
-                    attrs: { v: '1' },
-                    content: [
-                        createNode,
-                        {
-                            tag: 'width',
-                            attrs: {},
-                            content: '100'
-                        },
-                        {
-                            tag: 'height',
-                            attrs: {},
-                            content: '100'
-                        }
-                    ]
-                }
-            ]
+        const response = await businessGraphQL.executeCatalogMutation(QueryIds.CATALOG_ADD_PRODUCT, {
+            product: {
+                biz_jid: catalogJid(),
+                ...productImageDimensions,
+                product_info: toProductGraphQLInput(create)
+            }
         });
-        const productCatalogAddNode = getBinaryNodeChild(result, 'product_catalog_add');
-        const productNode = getBinaryNodeChild(productCatalogAddNode, 'product');
-        return parseProductNode(productNode);
+        return parseProductMutation(response.xfb_whatsapp_catalog_add_product?.product, 'xfb_whatsapp_catalog_add_product');
     };
+    /** Deletes products with WAWebBizCatalogManagementDeleteProductMutation over Facebook's GraphQL API */
     const productDelete = async (productIds) => {
-        const result = await query({
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'set',
-                xmlns: 'w:biz:catalog'
-            },
-            content: [
-                {
-                    tag: 'product_catalog_delete',
-                    attrs: { v: '1' },
-                    content: productIds.map(id => ({
-                        tag: 'product',
-                        attrs: {},
-                        content: [
-                            {
-                                tag: 'id',
-                                attrs: {},
-                                content: Buffer.from(id)
-                            }
-                        ]
-                    }))
-                }
-            ]
-        });
-        const productCatalogDelNode = getBinaryNodeChild(result, 'product_catalog_delete');
-        return {
-            deleted: +(productCatalogDelNode?.attrs.deleted_count || 0)
-        };
+        const response = await businessGraphQL.executeCatalogMutation(QueryIds.CATALOG_DELETE_PRODUCT, { biz_jid: catalogJid(), product_ids: productIds });
+        const deleted = response.xfb_whatsapp_catalog_delete_product?.deleted_count;
+        if (typeof deleted !== 'number') {
+            throw new Boom('Unexpected xfb_whatsapp_catalog_delete_product response, deleted_count is missing', {
+                statusCode: 500
+            });
+        }
+        return { deleted };
     };
     return {
         ...sock,

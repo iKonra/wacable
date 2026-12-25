@@ -26,8 +26,9 @@ const getUserAgent = (config) => {
         localeCountryIso31661Alpha2: config.countryCode
     };
 };
+// WhatsApp closes a WEB client that claims DARWIN with a 428 before it sends a QR,
+// so macOS Desktop stays on WEB_BROWSER. The full sync request is in the device props.
 const PLATFORM_MAP = {
-    'Mac OS': proto.ClientPayload.WebInfo.WebSubPlatform.DARWIN,
     Windows: proto.ClientPayload.WebInfo.WebSubPlatform.WIN_HYBRID
 };
 const getWebInfo = (config) => {
@@ -97,7 +98,7 @@ export const generateRegistrationNode = ({ registrationId, signedPreKey, signedI
             supportFbidBotChatHistory: true,
             supportAddOnHistorySyncMigration: undefined,
             supportMessageAssociation: true,
-            supportGroupHistory: false,
+            supportGroupHistory: true,
             onDemandReady: undefined,
             supportGuestChat: undefined
         },

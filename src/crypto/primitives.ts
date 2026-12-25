@@ -1,7 +1,7 @@
 /**
  * Small crypto primitives of the WhatsApp protocol, on `node:crypto` only.
  */
-import { createHash, hkdfSync } from 'node:crypto';
+import { createHash, createHmac, hkdfSync } from 'node:crypto';
 
 export interface HkdfInfo {
   salt?: Uint8Array | null;
@@ -70,3 +70,30 @@ export class LTHashAntiTampering {
     }
   }
 }
+
+const hmac = (algorithm: 'sha256' | 'sha512', key: Uint8Array, ...parts: Array<Uint8Array | string>): Buffer => {
+  const h = createHmac(algorithm, key);
+  for (const part of parts) h.update(part);
+  return h.digest();
+};
+
+const uint64 = (value: number | bigint): Buffer => {
+  const out = Buffer.alloc(8);
+  out.writeBigUInt64BE(BigInt(value));
+  return out;
+};
+
+/** MAC of an app-state record's index. */
+export const generateIndexMac = (index: Uint8Array, key: Uint8Array): Buffer => hmac('sha256', key, index);
+
+/** MAC of an app-state record's encrypted value. `operation`: 1 = set, 2 = remove. */
+export const generateContentMac = (operation: 1 | 2, data: Uint8Array, keyId: Uint8Array, key: Uint8Array): Buffer =>
+  hmac('sha512', key, Buffer.of(operation), keyId, data, uint64(keyId.length + 1)).subarray(0, 32);
+
+/** MAC of a whole app-state collection at a version. */
+export const generateSnapshotMac = (ltHash: Uint8Array, version: number | bigint, name: string, key: Uint8Array): Buffer =>
+  hmac('sha256', key, ltHash, uint64(version), name);
+
+/** MAC of one app-state patch. */
+export const generatePatchMac = (snapshotMac: Uint8Array, valueMacs: Uint8Array[], version: number | bigint, name: string, key: Uint8Array): Buffer =>
+  hmac('sha256', key, snapshotMac, ...valueMacs, uint64(version), name);

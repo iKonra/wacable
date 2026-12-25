@@ -61,11 +61,11 @@ export const extractE2ESessionFromRetryReceipt = (receipt) => {
     if (!keysNode)
         return null;
     const typeBuf = getBinaryNodeChildBuffer(keysNode, 'type');
-    if (!typeBuf || typeBuf.length !== 1 || typeBuf[0] !== KEY_BUNDLE_TYPE[0])
+    if (typeBuf?.length !== 1 || typeBuf[0] !== KEY_BUNDLE_TYPE[0])
         return null;
     const identity = getBinaryNodeChildBuffer(keysNode, 'identity');
     const skey = getBinaryNodeChild(keysNode, 'skey');
-    if (!identity || identity.length !== 32 || !skey)
+    if (identity?.length !== 32 || !skey)
         return null;
     const registrationId = getBinaryNodeChildUInt(receipt, 'registration', 4);
     if (!isValidUInt(registrationId))
@@ -73,7 +73,7 @@ export const extractE2ESessionFromRetryReceipt = (receipt) => {
     const signedPubKey = getBinaryNodeChildBuffer(skey, 'value');
     const signedSig = getBinaryNodeChildBuffer(skey, 'signature');
     const signedKeyId = getBinaryNodeChildUInt(skey, 'id', 3);
-    if (!signedPubKey || signedPubKey.length !== 32 || !signedSig || !isValidUInt(signedKeyId)) {
+    if (signedPubKey?.length !== 32 || !signedSig || !isValidUInt(signedKeyId)) {
         return null;
     }
     const preKeyNode = getBinaryNodeChild(keysNode, 'key');
@@ -81,7 +81,7 @@ export const extractE2ESessionFromRetryReceipt = (receipt) => {
     if (preKeyNode) {
         const preKeyPub = getBinaryNodeChildBuffer(preKeyNode, 'value');
         const preKeyId = getBinaryNodeChildUInt(preKeyNode, 'id', 3);
-        if (!preKeyPub || preKeyPub.length !== 32 || !isValidUInt(preKeyId)) {
+        if (preKeyPub?.length !== 32 || !isValidUInt(preKeyId)) {
             return null;
         }
         preKey = { keyId: preKeyId, publicKey: generateSignalPubKey(preKeyPub) };
@@ -105,9 +105,18 @@ export const parseAndInjectE2ESessions = async (node, repository) => {
             signature: getBinaryNodeChildBuffer(key, 'signature')
         }
         : undefined;
-    const nodes = getBinaryNodeChildren(getBinaryNodeChild(node, 'list'), 'user');
-    for (const node of nodes) {
-        assertNodeErrorFree(node);
+    // a <user> can carry its own <error> (e.g. a removed companion device). As WAWebFetchPrekeysJob and
+    // WAWebManageE2ESessionsJob do, the other users' bundles are still injected before the first error is thrown
+    const nodes = [];
+    let firstError;
+    for (const user of getBinaryNodeChildren(getBinaryNodeChild(node, 'list'), 'user')) {
+        try {
+            assertNodeErrorFree(user);
+            nodes.push(user);
+        }
+        catch (err) {
+            firstError ?? (firstError = err);
+        }
     }
     // Most of the work in repository.injectE2ESession is CPU intensive, not IO
     // So Promise.all doesn't really help here,
@@ -134,24 +143,38 @@ export const parseAndInjectE2ESessions = async (node, repository) => {
             });
         }
     }
+    if (firstError) {
+        throw firstError;
+    }
 };
 export const extractDeviceJids = (result, myJid, myLid, excludeZeroDevices) => {
-    const { user: myUser, device: myDevice } = jidDecode(myJid);
+    const { user: myUser, device: myDevice = 0 } = jidDecode(myJid);
+    const myLidUser = jidDecode(myLid)?.user ?? myLid;
     const extracted = [];
     for (const userResult of result) {
         const { devices, id } = userResult;
         const decoded = jidDecode(id), { user, server } = decoded;
-        let { domainType } = decoded;
+        const { domainType: userDomainType } = decoded;
+        // A phone number and another account's LID can have the same digits.
+        const lidDomain = userDomainType === WAJIDDomains.LID || userDomainType === WAJIDDomains.HOSTED_LID;
+        const ownUser = lidDomain ? myLidUser : myUser;
         const deviceList = devices?.deviceList;
         if (!Array.isArray(deviceList))
             continue;
         for (const { id: device, keyIndex, isHosted } of deviceList) {
             if ((!excludeZeroDevices || device !== 0) && // if zero devices are not-excluded, or device is non zero
-                ((myUser !== user && myLid !== user) || myDevice !== device) && // either different user or if me user, not this device
+                (ownUser !== user || myDevice !== device) &&
                 (device === 0 || !!keyIndex) // ensure that "key-index" is specified for "non-zero" devices, produces a bad req otherwise
             ) {
-                if (isHosted) {
-                    domainType = domainType === WAJIDDomains.LID ? WAJIDDomains.HOSTED_LID : WAJIDDomains.HOSTED;
+                // Per device on purpose: one shared variable let a hosted device
+                // leave the domain rewritten for every device listed after it.
+                let domainType = userDomainType;
+                // Device 99 must always be on the hosted domain. An already-hosted
+                // LID stays on the LID side: mapping it to plain HOSTED would move
+                // the JID into the PN namespace and address the wrong session.
+                if (isHosted || device === 99) {
+                    const isLidSide = domainType === WAJIDDomains.LID || domainType === WAJIDDomains.HOSTED_LID;
+                    domainType = isLidSide ? WAJIDDomains.HOSTED_LID : WAJIDDomains.HOSTED;
                 }
                 extracted.push({
                     user,
@@ -178,9 +201,25 @@ export const getNextPreKeys = async ({ creds, keys }, count) => {
     const preKeys = await getPreKeys(keys, preKeysRange[0], preKeysRange[0] + preKeysRange[1]);
     return { update, preKeys };
 };
+/**
+ * Build the IQ node for a pre-key upload and split the creds update into
+ * two halves: an "allocation" update that's safe to commit immediately
+ * (advances `nextPreKeyId` so a parallel generation never reuses the
+ * same id range), and a "commit" update that should only be committed
+ * AFTER the server confirms the upload (advances `firstUnuploadedPreKeyId`
+ * — applying it before the server actually has the keys means a later
+ * upload-failure would leave generated-but-never-uploaded keys orphaned
+ * in the local store, since subsequent upload calls would skip past them).
+ *
+ * Stage 10 (M2 closure): the previous single `update` collapsed both
+ * fields and was emitted before the upload completed, so a permanent
+ * upload failure permanently lost the generated keys.
+ */
 export const getNextPreKeysNode = async (state, count) => {
     const { creds } = state;
     const { update, preKeys } = await getNextPreKeys(state, count);
+    const allocUpdate = { nextPreKeyId: update.nextPreKeyId };
+    const commitUpdate = { firstUnuploadedPreKeyId: update.firstUnuploadedPreKeyId };
     const node = {
         tag: 'iq',
         attrs: {
@@ -196,5 +235,17 @@ export const getNextPreKeysNode = async (state, count) => {
             xmppSignedPreKey(creds.signedPreKey)
         ]
     };
-    return { update, node };
+    const result = { allocUpdate, commitUpdate, node };
+    Object.defineProperty(result, 'update', {
+        enumerable: false,
+        get() {
+            if (!warnedPreKeysNodeUpdate) {
+                warnedPreKeysNodeUpdate = true;
+                process.emitWarning('getNextPreKeysNode(...).update is deprecated. Apply allocUpdate before uploading and commitUpdate after the server confirms the upload.', { type: 'DeprecationWarning', code: 'BAILEYS_PREKEYS_NODE_UPDATE' });
+            }
+            return { ...allocUpdate, ...commitUpdate };
+        }
+    });
+    return result;
 };
+let warnedPreKeysNodeUpdate = false;

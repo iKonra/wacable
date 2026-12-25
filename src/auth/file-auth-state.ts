@@ -207,6 +207,14 @@ export async function useFileAuthState(folder: string, { createCreds, reviveKey 
           }
         }
         await Promise.all(tasks);
+      },
+      // Ids as they are in the file names: exact for Signal sessions (digits,
+      // dot, underscore), the only ones the engine lists.
+      async *listIds(type) {
+        const prefix = `${type}-`;
+        for (const name of await fsp.readdir(root)) {
+          if (name.startsWith(prefix) && name.endsWith('.json')) yield name.slice(prefix.length, -'.json'.length);
+        }
       }
     }
   };

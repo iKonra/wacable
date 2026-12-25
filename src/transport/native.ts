@@ -30,7 +30,7 @@ import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, CreatedGroup, 
 /** proto.WebMessageInfo.Status: DELIVERY_ACK = 3, READ = 4, PLAYED = 5 */
 const RECEIPT_STATUS: Record<number, Receipt['status']> = { 3: 'delivered', 4: 'read', 5: 'played' };
 
-const OFFLINE_NODE_EVENTS = ['CB:message', 'CB:receipt', 'CB:notification', 'CB:call'] as const;
+const OFFLINE_NODE_EVENTS = ['CB:message', 'CB:status', 'CB:receipt', 'CB:notification', 'CB:call'] as const;
 
 type BinaryNodeLike = { tag: string; attrs: Record<string, string>; content?: unknown };
 
@@ -170,7 +170,8 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
       sock.ev.on('message-receipt.update', (items: any[]) => {
         for (const item of items || []) {
           const r = item?.receipt || {};
-          if (!item?.key?.fromMe || !item.key.id) continue;
+          // a 1:1 receipt also comes as a status update, reported above
+          if (!item?.key?.fromMe || !item.key.id || !item.key.remoteJid?.endsWith('@g.us') && item.key.remoteJid !== STATUS_JID) continue;
           const status: Receipt['status'] = r.playedTimestamp ? 'played' : r.readTimestamp ? 'read' : 'delivered';
           conn.emit('receipt', { id: item.key.id, remoteJid: item.key.remoteJid, participant: r.userJid, status } satisfies Receipt);
         }
@@ -257,7 +258,7 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         openScheduled: ({ encIv, encPayload, secret }: any, key: Buffer) => openScheduledMessage({ encIv, encPayload }, key, secret) as Record<string, any>,
         openAnswer: (msg: WaMessage, original: any) => openAnswer(sock, msg, original),
         findUsername: async (username: string, key?: string) => {
-          const found = await sock.resolveUsername(username, key);
+          const found = await sock.resolveUsername(username, { key });
           return found?.lid ? { id: found.lid } : found?.keyRequired ? { keyRequired: true } : null;
         },
         raw: sock,

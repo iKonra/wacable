@@ -1,16 +1,27 @@
 import { Cache as NodeCache } from '../../util/cache.js';
 import { WacableError as Boom } from '../../util/errors.js';
+import { randomUUID } from 'crypto';
+import { Cache as LRUCache } from '../../util/cache.js';
 import { proto } from '../WAProto/index.js';
 import { DEFAULT_CACHE_TTLS, HISTORY_SYNC_PAUSED_TIMEOUT_MS, PROCESSABLE_HISTORY_TYPES } from '../Defaults/index.js';
-import { ALL_WA_PATCH_NAMES } from '../Types/index.js';
+import { ALL_WA_PATCH_NAMES, DisconnectReason, QueryIds } from '../Types/index.js';
 import { SyncState } from '../Types/State.js';
-import { chatModificationToAppPatch, decodePatches, decodeSyncdSnapshot, encodeSyncdPatch, ensureLTHashStateVersion, extractSyncdPatches, generateProfilePicture, getHistoryMsg, isAppStateSyncIrrecoverable, isMissingKeyError, MAX_SYNC_ATTEMPTS, newLTHashState, processSyncAction } from '../Utils/index.js';
-import { makeMutex } from '../Utils/make-mutex.js';
+import { chatModificationToAppPatch, encodeSyncdPatch, ensureLTHashStateVersion, extractSyncdPatches, generateProfilePicture, getHistoryMsg, isAppStateSyncIrrecoverable, isMissingKeyError, isUsernameKey, newLTHashState, normalizeUsername, processSyncAction, validateUsername } from '../Utils/index.js';
+import { applyAppStatePage } from '../Utils/app-state.js';
+import { agentIdOf, applyAssignments, assignedAgent, assignedChats, chatJid, describeAgent, emitAssignmentUpdate, missingAfterSnapshot } from '../Utils/chat-assignment.js';
+import { decodeSyncActionData, encodeSyncActionData } from '../Utils/group-history-toggle.js';
+import { makeKeyedMutex, makeMutex } from '../Utils/make-mutex.js';
+import { makeMemorySecretKeys, MessageSecretStore } from '../Utils/message-secret-store.js';
 import processMessage from '../Utils/process-message.js';
 import { buildTcTokenFromJid } from '../Utils/tc-token-utils.js';
 import { assertNodeErrorFree, getBinaryNodeChild, getBinaryNodeChildren, isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, jidDecode, jidNormalizedUser, reduceBinaryNodeToDictionary, S_WHATSAPP_NET } from '../WABinary/index.js';
 import { USyncQuery, USyncUser } from '../WAUSync/index.js';
+import { executeWMexQuery } from './mex.js';
 import { makeSocket } from './socket.js';
+// WAWebMexUpdateTextStatusJobMutation
+const UPDATE_TEXT_STATUS_QUERY_ID = '9152604461510864';
+// WAWebTextStatusUtils.TEXT_STATUS_DURATION_INFINITE: the About stays until it is changed
+const TEXT_STATUS_DURATION_INFINITE = -1;
 export const buildProfilePictureQueryContent = (type, tcTokenContent) => {
     const picture = { tag: 'picture', attrs: { type, query: 'url' } };
     if (tcTokenContent?.length) {
@@ -20,8 +31,9 @@ export const buildProfilePictureQueryContent = (type, tcTokenContent) => {
 };
 export const makeChatsSocket = (config) => {
     const { logger, markOnlineOnConnect, fireInitQueries, appStateMacVerification, shouldIgnoreJid, shouldSyncHistoryMessage, getMessage } = config;
+    const downloadOptions = config.fetchAgent ? { ...config.options, agent: config.fetchAgent } : config.options;
     const sock = makeSocket(config);
-    const { ev, ws, authState, generateMessageTag, sendNode, query, signalRepository, onUnexpectedError, sendUnifiedSession, registerSocketEndHandler } = sock;
+    const { ev, ws, authState, generateMessageTag, sendNode, query, signalRepository, onUnexpectedError, sendUnifiedSession, registerSocketEndHandler, registerConnectionEndHandler, getMediaHost } = sock;
     const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping);
     let privacySettings;
     /** Server-assigned AB props for protocol behavior. */
@@ -34,12 +46,34 @@ export const makeChatsSocket = (config) => {
         lidTrustedTokenIssueToLid: false
     };
     let syncState = SyncState.Connecting;
-    /** this mutex ensures that messages are processed in order */
-    const messageMutex = makeMutex();
-    /** this mutex ensures that receipts are processed in order */
-    const receiptMutex = makeMutex();
-    /** this mutex ensures that app state patches are processed in order */
-    const appStatePatchMutex = makeMutex();
+    /**
+     * Per-chat mutex around message decrypt + downstream side effects.
+     * Stage 10: switched from a global `makeMutex()` to a keyed mutex
+     * keyed on `remoteJid` so messages for different chats can decrypt
+     * and project to events in parallel; same-chat messages stay
+     * strictly serialized (the order-within-a-chat contract the original
+     * mutex was protecting). Same-chat ordering is still required:
+     * `messageRetryManager.addRecentMessage`, the per-chat history
+     * append, and the downstream signal-layer side effects all assume
+     * sequential application per chat.
+     */
+    const messageMutex = makeKeyedMutex();
+    /** Per-chat mutex around receipt processing. Same rationale as `messageMutex`. */
+    const receiptMutex = makeKeyedMutex();
+    /**
+     * Per-`WAPatchName` app-state patch mutex (Stage 10 — closes the
+     * deferred per-collection finding). Was a single global
+     * `makeMutex()` that serialized every `appPatch` call across every
+     * collection (`critical_block`, `regular`, `regular_low`,
+     * `regular_high`, `critical_unblock_low`). Switched to a keyed
+     * mutex on the patch name so two collections can apply patches in
+     * parallel; same-collection patches still strictly serialize
+     * because their LTHash version chain requires sequential
+     * application (`encodeSyncdPatch` reserves the next version off
+     * the read state and a concurrent patch on the same collection
+     * must wait).
+     */
+    const appStatePatchMutex = makeKeyedMutex();
     /** this mutex ensures that notifications are processed in order */
     const notificationMutex = makeMutex();
     // Timeout for AwaitingInitialSync state
@@ -53,11 +87,28 @@ export const makeChatsSocket = (config) => {
     // Collections blocked on missing app state sync keys (mirrors WA Web's "Blocked" state).
     // When a key arrives via APP_STATE_SYNC_KEY_SHARE, these are re-synced.
     const blockedCollections = new Set();
+    let appStateConnection = 0;
     const placeholderResendCache = config.placeholderResendCache ||
         new NodeCache({
             stdTTL: DEFAULT_CACHE_TTLS.MSG_RETRY, // 1 hour
             useClones: false
         });
+    /**
+     * Idempotency cache for `processMessage` (M8 — Stage 8). TTL of 10 minutes
+     * covers typical retry/redelivery windows without keeping entries forever.
+     * Stored as `boolean` so the value's meaningless — presence alone signals
+     * "already processed".
+     */
+    const processedMessageCache = new NodeCache({
+        stdTTL: 10 * 60,
+        useClones: false
+    });
+    /**
+     * Secrets of messages we send, receive and sync, so addons to them decrypt
+     * without `getMessage`. wacable: in memory; the key store would get one
+     * file per message, for ever.
+     */
+    const messageSecretStore = new MessageSecretStore(makeMemorySecretKeys(), () => authState.creds.me?.id, logger, signalRepository.lidMapping);
     /** helper function to fetch the given app state sync key */
     const getAppStateSyncKey = async (keyId) => {
         const { [keyId]: key } = await authState.keys.get('app-state-sync-key', [keyId]);
@@ -65,7 +116,7 @@ export const makeChatsSocket = (config) => {
     };
     const fetchPrivacySettings = async (force = false) => {
         if (!privacySettings || force) {
-            const { content } = await query({
+            const reply = await query({
                 tag: 'iq',
                 attrs: {
                     xmlns: 'privacy',
@@ -74,7 +125,10 @@ export const makeChatsSocket = (config) => {
                 },
                 content: [{ tag: 'privacy', attrs: {} }]
             });
-            privacySettings = reduceBinaryNodeToDictionary(content?.[0], 'category');
+            const privacy = getBinaryNodeChild(reply, 'privacy');
+            if (!privacy)
+                throw new Boom('missing privacy settings in query response', { statusCode: 502 });
+            privacySettings = reduceBinaryNodeToDictionary(privacy, 'category');
         }
         return privacySettings;
     };
@@ -246,53 +300,208 @@ export const makeChatsSocket = (config) => {
             }
         });
     };
-    /** update the profile status for yourself */
+    /** update the profile status (About) for yourself */
     const updateProfileStatus = async (status) => {
-        await query({
-            tag: 'iq',
-            attrs: {
-                to: S_WHATSAPP_NET,
-                type: 'set',
-                xmlns: 'status'
-            },
-            content: [
-                {
-                    tag: 'status',
-                    attrs: {},
-                    content: Buffer.from(status, 'utf-8')
-                }
-            ]
-        });
+        const text = status === '' ? null : status;
+        const ephemeralDurationSec = text === null ? 0 : TEXT_STATUS_DURATION_INFINITE;
+        const result = await executeWMexQuery({
+            input: {
+                text,
+                ephemeral_duration_sec: ephemeralDurationSec
+            }
+        }, UPDATE_TEXT_STATUS_QUERY_ID, 'xwa2_update_text_status', query, generateMessageTag);
+        if (result?.result !== 'SUCCESS') {
+            throw new Boom('Failed to update profile status', { statusCode: 400, data: result });
+        }
     };
     const updateProfileName = async (name) => {
         await chatModify({ pushNameSetting: name }, '');
     };
-    /** The account behind a username: `{ lid }`, `{ keyRequired: true }` or null. From Baileys 7.3.0. */
-    const resolveUsername = async (username, key) => {
-        const contact = { tag: 'contact', attrs: { username, ...(key ? { pin: key } : {}) } };
+    // WA Web sends one session id with the availability checks and the set that follows them
+    // (WAWebUsernameCreationActionLogger.getSessionId)
+    const usernameSessionId = randomUUID();
+    const assertValidUsername = (username) => {
+        const error = validateUsername(username);
+        if (error) {
+            throw new Boom(`Invalid username: ${error}`, { statusCode: 400, data: { error } });
+        }
+    };
+    const updateMeUsername = (username) => {
+        if (authState.creds.me && authState.creds.me.username !== (username ?? undefined)) {
+            ev.emit('creds.update', { me: { ...authState.creds.me, username: username ?? undefined } });
+        }
+    };
+    /** serializes username reads and changes, so a stale read never overwrites `creds.me.username` */
+    const usernameMutex = makeMutex();
+    /** fetch your own username, its state and its username key */
+    const getUsername = () => usernameMutex.mutex(fetchUsername);
+    /**
+     * Applies your username from an account sync notification, after any username read or change
+     * already in flight, so their older answer cannot overwrite it.
+     * @internal
+     */
+    const applySyncedOwnUsername = (username) => usernameMutex.mutex(() => updateMeUsername(username));
+    const fetchUsername = async () => {
+        try {
+            const result = await executeWMexQuery({}, QueryIds.USERNAME_GET, 'xwa2_username_get', query, generateMessageTag);
+            const info = result?.username_info;
+            const username = info?.username ? normalizeUsername(info.username) : null;
+            updateMeUsername(username);
+            return {
+                username,
+                state: info?.state === 'ACTIVE' || info?.state === 'RESERVED' ? info.state : null,
+                key: info?.pin || null
+            };
+        }
+        catch (error) {
+            // no username set (WAWebMexGetUsernameJob)
+            if (error instanceof Boom && error.output.statusCode === 404) {
+                updateMeUsername(null);
+                return { username: null, state: null, key: null };
+            }
+            throw error;
+        }
+    };
+    const sendSetUsername = async (variables) => {
+        const result = await executeWMexQuery(variables, QueryIds.USERNAME_SET, 'xwa2_username_set', query, generateMessageTag);
+        if (result?.result !== 'SUCCESS') {
+            throw new Boom('Failed to set username', { statusCode: 400, data: result });
+        }
+    };
+    /** set or change your own username. Throws a Boom with a `UsernameErrorCode` status when WhatsApp refuses it */
+    const setUsername = async (username) => {
+        username = normalizeUsername(username);
+        assertValidUsername(username);
+        await usernameMutex.mutex(async () => {
+            const { state } = await fetchUsername();
+            await sendSetUsername({
+                input: username,
+                reserved: state === 'RESERVED',
+                session_id: usernameSessionId,
+                source: 'USER_INPUT'
+            });
+            updateMeUsername(username);
+        });
+    };
+    /** remove your own username */
+    const removeUsername = () => usernameMutex.mutex(async () => {
+        // an empty variables object removes the username (WAWebMexSetUsernameJob)
+        await sendSetUsername({});
+        updateMeUsername(null);
+    });
+    /** check whether a username can be taken, with suggestions from WhatsApp when it cannot */
+    const checkUsernameAvailability = async (username) => {
+        username = normalizeUsername(username);
+        assertValidUsername(username);
+        const result = await executeWMexQuery({ input: username, session_id: usernameSessionId, source: 'USER_INPUT' }, QueryIds.USERNAME_CHECK, 'xwa2_username_check', query, generateMessageTag);
+        return {
+            available: result?.result === 'SUCCESS',
+            suggestions: result?.suggestions ?? []
+        };
+    };
+    const sendSetUsernameKey = async (variables) => {
+        const result = await executeWMexQuery(variables, QueryIds.USERNAME_KEY_SET, 'xwa2_username_pin_set', query, generateMessageTag);
+        if (result?.result !== 'SUCCESS') {
+            throw new Boom('Failed to set username key', { statusCode: 400, data: result });
+        }
+    };
+    /** set the username key (PIN) people must enter to start a chat with you by username */
+    const setUsernameKey = async (key) => {
+        if (!isUsernameKey(key)) {
+            throw new Boom('Invalid username key, expected 4 digits or 6 uppercase letters and digits', {
+                statusCode: 400
+            });
+        }
+        await sendSetUsernameKey({ pin: key });
+    };
+    /** remove the username key, so anyone with your username can start a chat with you */
+    const removeUsernameKey = async () => {
+        // an empty variables object removes the key (WAWebMexSetUsernameKeyJob)
+        await sendSetUsernameKey({});
+    };
+    // last username emitted per user, so a username repeated on every message is emitted once
+    const knownUsernames = new LRUCache({ max: 5000 });
+    /** emit `contacts.update` for usernames learned from WhatsApp, the way WA Web updates its contact records */
+    const learnUsernames = (updates) => {
+        const contacts = [];
+        for (const update of updates) {
+            if (!update.id || update.username === undefined || update.username === '')
+                continue;
+            const id = jidNormalizedUser(update.id);
+            const username = update.username === null ? null : normalizeUsername(update.username);
+            if (!id || shouldIgnoreJid(id) || knownUsernames.get(id) === (username ?? ''))
+                continue;
+            knownUsernames.set(id, username ?? '');
+            // a removed username is sent as an explicit `undefined`, which Object.assign and spreads apply
+            contacts.push({ id, username: username ?? undefined });
+        }
+        if (contacts.length) {
+            ev.emit('contacts.update', contacts);
+        }
+    };
+    /** fetch the usernames of users. `null` means the user has no username */
+    const fetchUsernames = async (...jids) => {
+        const usyncQuery = new USyncQuery().withUsernameProtocol();
+        for (const jid of jids) {
+            usyncQuery.withUser(new USyncUser().withId(jid));
+        }
+        const result = await sock.executeUSyncQuery(usyncQuery);
+        const usernames = (result?.list ?? []).map(({ id, username }) => ({
+            id,
+            // an empty <username> means the user has none (WAWebHandleUsernameSync)
+            username: typeof username === 'string' ? username : null
+        }));
+        learnUsernames(usernames);
+        return usernames;
+    };
+    /**
+     * find the account behind a username, as WA Web does when you search for one (WAWebQueryExistsJob).
+     * Pass the username key when the account has one
+     */
+    const resolveUsername = async (username, { key } = {}) => {
+        username = normalizeUsername(username);
         const result = await query({
             tag: 'iq',
             attrs: { to: S_WHATSAPP_NET, type: 'get', xmlns: 'usync' },
-            content: [{
+            content: [
+                {
                     tag: 'usync',
                     attrs: { context: 'interactive', mode: 'query', sid: generateMessageTag(), last: 'true', index: '0' },
                     content: [
                         { tag: 'query', attrs: {}, content: [{ tag: 'contact', attrs: { addressing_mode: 'lid' } }] },
-                        { tag: 'list', attrs: {}, content: [{ tag: 'user', attrs: {}, content: [contact] }] }
+                        {
+                            tag: 'list',
+                            attrs: {},
+                            content: [
+                                {
+                                    tag: 'user',
+                                    attrs: {},
+                                    content: [{ tag: 'contact', attrs: { username, ...(key ? { pin: key } : {}) } }]
+                                }
+                            ]
+                        }
                     ]
-                }]
+                }
+            ]
         });
         const list = getBinaryNodeChildren(getBinaryNodeChild(getBinaryNodeChild(result, 'usync'), 'list'), 'user');
-        const found = getBinaryNodeChild(list[0], 'contact');
-        if (list.length !== 1 || !found) {
+        const contact = getBinaryNodeChild(list[0], 'contact');
+        if (list.length !== 1 || !contact) {
             return null;
         }
-        assertNodeErrorFree(found);
-        if (found.attrs.type === 'out') {
+        assertNodeErrorFree(contact);
+        if (contact.attrs.type === 'out') {
             return null;
         }
-        // the server leaves the jid out when the key is missing or wrong
-        return list[0].attrs.jid ? { lid: jidNormalizedUser(list[0].attrs.jid) } : { keyRequired: true };
+        // the server leaves out the jid when the username key is missing or wrong
+        if (!list[0].attrs.jid) {
+            return { keyRequired: true };
+        }
+        const lid = jidNormalizedUser(list[0].attrs.jid);
+        const resolved = contact.attrs.username ? normalizeUsername(contact.attrs.username) : username;
+        knownUsernames.set(lid, resolved);
+        ev.emit('contacts.upsert', [{ id: lid, username: resolved }]);
+        return { lid, username: resolved };
     };
     const fetchBlocklist = async () => {
         const result = await query({
@@ -303,8 +512,13 @@ export const makeChatsSocket = (config) => {
                 type: 'get'
             }
         });
-        const listNode = getBinaryNodeChild(result, 'list');
-        return getBinaryNodeChildren(listNode, 'item').map(n => n.attrs.jid);
+        const items = getBinaryNodeChildren(getBinaryNodeChild(result, 'list'), 'item');
+        // blocked accounts can carry their username (WASmaxInBlocklistsUsernameMixin)
+        learnUsernames(items.map(({ attrs }) => ({ id: attrs.jid, username: attrs.username })));
+        const blocklist = items.map(n => n.attrs.jid);
+        // the IQ returns the whole list, so WA Web replaces its stored blocklist with it
+        ev.emit('blocklist.set', { blocklist: blocklist.filter((jid) => !!jid) });
+        return blocklist;
     };
     const updateBlockStatus = async (jid, action) => {
         const normalizedJid = jidNormalizedUser(jid);
@@ -432,148 +646,155 @@ export const makeChatsSocket = (config) => {
     const newAppStateChunkHandler = (isInitialSync) => {
         return {
             onMutation(mutation) {
+                // WhatsApp Web drops the secrets of messages these actions delete
+                void messageSecretStore.applySyncAction(mutation);
                 processSyncAction(mutation, ev, authState.creds.me, isInitialSync ? { accountSettings: authState.creds.accountSettings } : undefined, logger);
             }
         };
     };
-    const resyncAppState = ev.createBufferedFunction(async (collections, isInitialSync) => {
-        const appStateSyncKeyCache = new Map();
-        const getCachedAppStateSyncKey = async (keyId) => {
-            if (appStateSyncKeyCache.has(keyId)) {
-                return appStateSyncKeyCache.get(keyId) ?? undefined;
+    const appStateQuery = async (collection) => {
+        const reply = await query({
+            tag: 'iq',
+            attrs: { to: S_WHATSAPP_NET, xmlns: 'w:sync:app:state', type: 'set' },
+            content: [{ tag: 'sync', attrs: {}, content: [collection] }]
+        });
+        const response = getBinaryNodeChild(getBinaryNodeChild(reply, 'sync'), 'collection');
+        if (response?.attrs.type === 'error') {
+            assertNodeErrorFree(response);
+            throw new Boom('app-state collection request failed', { statusCode: 502 });
+        }
+        return reply;
+    };
+    // Some custom stores serialize only the original three LTHash fields.
+    // Reuse the directory only while the persisted version and hash still match.
+    let lastDirectory;
+    const readAppState = async (name) => {
+        const { [name]: state } = await authState.keys.get('app-state-sync-version', [name]);
+        if (!state)
+            return newLTHashState();
+        if (name === 'regular' &&
+            !state.chatAssignments &&
+            lastDirectory?.version === state.version &&
+            Buffer.from(lastDirectory.hash).equals(state.hash)) {
+            return { ...state, chatAssignments: lastDirectory.chatAssignments };
+        }
+        return ensureLTHashStateVersion(state);
+    };
+    const saveAppState = async (name, state) => {
+        await authState.keys.set({ 'app-state-sync-version': { [name]: state } });
+        if (name === 'regular') {
+            lastDirectory = { version: state.version, hash: state.hash, chatAssignments: state.chatAssignments };
+        }
+    };
+    const isAppStateConnectionActive = (connection) => connection === appStateConnection && ws.isOpen;
+    // Hold the collection lock across sync and commit. A reconnect invalidates unfinished pages.
+    const syncAppStateCollection = async (name, isInitialSync, connection, ensureAssignments = false) => {
+        const saved = await readAppState(name);
+        const initialVersion = saved.version;
+        const rebuild = ensureAssignments && !saved.chatAssignments?.complete;
+        let state = rebuild ? newLTHashState() : saved;
+        let complete = !state.version || !!state.chatAssignments?.complete;
+        const pending = [];
+        let replaced = false;
+        const mutations = Object.create(null);
+        let attempts = 0;
+        let committed = false;
+        const savePage = async (next, { snapshot, hasMorePatches: more, patches }) => {
+            if (name !== 'regular') {
+                if (snapshot || patches.length) {
+                    await saveAppState(name, next.state);
+                    state = next.state;
+                }
+                return true;
             }
-            const key = await getAppStateSyncKey(keyId);
-            appStateSyncKeyCache.set(keyId, key ?? null);
-            return key;
+            // A rebuild must not replace a working session with a partial or missing snapshot.
+            if (rebuild && !more && next.state.version < initialVersion) {
+                throw new Boom('Incomplete regular app-state sync', { statusCode: 409 });
+            }
+            if (!snapshot && !patches.length && !rebuild && state === saved && saved.version)
+                return true;
+            if (snapshot)
+                complete = true;
+            const { agents, chats, updates } = await applyAssignments(snapshot ? undefined : state.chatAssignments, next.assignments, signalRepository.lidMapping, authState.creds.me, next.historicalAssignments);
+            if (!isAppStateConnectionActive(connection))
+                return false;
+            next.state.chatAssignments = { agents, chats, complete: complete && !more };
+            // A normal sync saves every page. A rebuild keeps the old session until its last page.
+            if (!rebuild || !more)
+                await saveAppState(name, next.state);
+            state = next.state;
+            if (snapshot) {
+                // the snapshot covers every change since the sync started
+                pending.length = 0;
+                replaced = true;
+            }
+            for (const update of updates)
+                pending.push(update);
+            return true;
         };
-        // we use this to determine which events to fire
-        // otherwise when we resync from scratch -- all notifications will fire
-        const initialVersionMap = {};
-        const globalMutationMap = {};
-        await authState.keys.transaction(async () => {
-            const collectionsToHandle = new Set(collections);
-            // in case something goes wrong -- ensure we don't enter a loop that cannot be exited from
-            const attemptsMap = {};
-            // collections that failed and need a full snapshot on retry
-            // mirrors WA Web's ErrorFatal -> force snapshot behavior
-            const forceSnapshotCollections = new Set();
-            // keep executing till all collections are done
-            // sometimes a single patch request will not return all the patches (God knows why)
-            // so we fetch till they're all done (this is determined by the "has_more_patches" flag)
-            while (collectionsToHandle.size) {
-                const states = {};
-                const nodes = [];
-                for (const name of collectionsToHandle) {
-                    const result = await authState.keys.get('app-state-sync-version', [name]);
-                    let state = result[name];
-                    if (state) {
-                        state = ensureLTHashStateVersion(state);
-                        if (typeof initialVersionMap[name] === 'undefined') {
-                            initialVersionMap[name] = state.version;
-                        }
-                    }
-                    else {
-                        state = newLTHashState();
-                    }
-                    states[name] = state;
-                    const shouldForceSnapshot = forceSnapshotCollections.has(name);
-                    if (shouldForceSnapshot) {
-                        forceSnapshotCollections.delete(name);
-                    }
-                    logger.info(`resyncing ${name} from v${state.version}${shouldForceSnapshot ? ' (forcing snapshot)' : ''}`);
-                    nodes.push({
+        try {
+            while (isAppStateConnectionActive(connection)) {
+                try {
+                    const reply = await appStateQuery({
                         tag: 'collection',
                         attrs: {
                             name,
-                            version: state.version.toString(),
-                            // return snapshot if syncing from scratch or forcing after a failed attempt
-                            return_snapshot: (shouldForceSnapshot || !state.version).toString()
+                            version: String(state.version),
+                            return_snapshot: String(attempts > 0 || !state.version)
                         }
                     });
+                    const { [name]: page } = await extractSyncdPatches(reply, downloadOptions, getMediaHost());
+                    if (!page)
+                        throw new Boom('missing app-state collection in query response', { statusCode: 502 });
+                    const next = await applyAppStatePage(name, page, state, ids => Promise.resolve(authState.keys.get('app-state-sync-key', ids)), downloadOptions, getMediaHost(), rebuild ? { snapshot: true, patch: true } : appStateMacVerification, initialVersion);
+                    if (!isAppStateConnectionActive(connection))
+                        return undefined;
+                    if (page.hasMorePatches && next.state.version <= state.version) {
+                        throw new Boom('app-state pagination did not advance', { statusCode: 502 });
+                    }
+                    if (!(await savePage(next, page)))
+                        return undefined;
+                    Object.assign(mutations, next.mutations);
+                    attempts = 0;
+                    if (!page.hasMorePatches) {
+                        blockedCollections.delete(name);
+                        committed = true;
+                        return state;
+                    }
                 }
-                const result = await query({
-                    tag: 'iq',
-                    attrs: {
-                        to: S_WHATSAPP_NET,
-                        xmlns: 'w:sync:app:state',
-                        type: 'set'
-                    },
-                    content: [
-                        {
-                            tag: 'sync',
-                            attrs: {},
-                            content: nodes
-                        }
-                    ]
-                });
-                // extract from binary node
-                const decoded = await extractSyncdPatches(result, config?.options);
-                for (const key in decoded) {
-                    const name = key;
-                    const { patches, hasMorePatches, snapshot } = decoded[name];
-                    try {
-                        if (snapshot) {
-                            const { state: newState, mutationMap } = await decodeSyncdSnapshot(name, snapshot, getCachedAppStateSyncKey, initialVersionMap[name], appStateMacVerification.snapshot, logger);
-                            states[name] = newState;
-                            Object.assign(globalMutationMap, mutationMap);
-                            logger.info(`restored state of ${name} from snapshot to v${newState.version} with mutations`);
-                            await authState.keys.set({ 'app-state-sync-version': { [name]: newState } });
-                        }
-                        // only process if there are syncd patches
-                        if (patches.length) {
-                            const { state: newState, mutationMap } = await decodePatches(name, patches, states[name], getCachedAppStateSyncKey, config.options, initialVersionMap[name], logger, appStateMacVerification.patch);
-                            await authState.keys.set({ 'app-state-sync-version': { [name]: newState } });
-                            logger.info(`synced ${name} to v${newState.version}`);
-                            initialVersionMap[name] = newState.version;
-                            Object.assign(globalMutationMap, mutationMap);
-                        }
-                        if (hasMorePatches) {
-                            logger.info(`${name} has more patches...`);
-                        }
-                        else {
-                            // collection is done with sync
-                            collectionsToHandle.delete(name);
-                        }
-                    }
-                    catch (error) {
-                        attemptsMap[name] = (attemptsMap[name] || 0) + 1;
-                        const logData = {
-                            name,
-                            attempt: attemptsMap[name],
-                            version: states[name].version,
-                            statusCode: error.output?.statusCode,
-                            errorType: error.name,
-                            error: error.stack
-                        };
-                        if (isMissingKeyError(error) && attemptsMap[name] >= MAX_SYNC_ATTEMPTS) {
-                            // WA Web treats missing keys as "Blocked" — park the collection
-                            // until the key arrives via APP_STATE_SYNC_KEY_SHARE.
-                            logger.warn(logData, `${name} blocked on missing key from v${states[name].version}, parking after ${attemptsMap[name]} attempts`);
-                            blockedCollections.add(name);
-                            collectionsToHandle.delete(name);
-                        }
-                        else if (isMissingKeyError(error)) {
-                            // Retry with a snapshot which may use a different key.
-                            logger.info(logData, `${name} blocked on missing key from v${states[name].version}, retrying with snapshot`);
-                            forceSnapshotCollections.add(name);
-                        }
-                        else if (isAppStateSyncIrrecoverable(error, attemptsMap[name])) {
-                            logger.warn(logData, `failed to sync ${name} from v${states[name].version}, giving up`);
-                            collectionsToHandle.delete(name);
-                        }
-                        else {
-                            logger.info(logData, `failed to sync ${name} from v${states[name].version}, forcing snapshot retry`);
-                            // force a full snapshot on retry to recover from
-                            // corrupted local state (e.g. LTHash MAC mismatch)
-                            forceSnapshotCollections.add(name);
-                        }
-                    }
+                catch (err) {
+                    if (!isAppStateConnectionActive(connection))
+                        return undefined;
+                    attempts += 1;
+                    logger.warn({ err, name, attempts, version: state.version }, 'app-state page failed');
+                    if (!isAppStateSyncIrrecoverable(err, attempts))
+                        continue;
+                    if (isMissingKeyError(err))
+                        blockedCollections.add(name);
+                    return undefined;
                 }
             }
-        }, authState?.creds?.me?.id || 'resync-app-state');
-        const { onMutation } = newAppStateChunkHandler(isInitialSync);
-        for (const key in globalMutationMap) {
-            onMutation(globalMutationMap[key]);
+        }
+        finally {
+            if (!rebuild || committed) {
+                const { onMutation } = newAppStateChunkHandler(isInitialSync);
+                for (const mutation of Object.values(mutations))
+                    onMutation(mutation);
+                // Compare with the final directory, as pages after the snapshot can restore what it lacks.
+                const missing = replaced
+                    ? await missingAfterSnapshot(saved.chatAssignments, state.chatAssignments, pending, signalRepository.lidMapping, authState.creds.me)
+                    : [];
+                for (const update of [...missing, ...pending])
+                    emitAssignmentUpdate(ev, update);
+            }
+        }
+    };
+    const resyncAppState = ev.createBufferedFunction(async (collections, isInitialSync) => {
+        const connection = appStateConnection;
+        for (const name of new Set(collections)) {
+            if (!isAppStateConnectionActive(connection))
+                return;
+            await appStatePatchMutex.mutex(name, () => syncAppStateCollection(name, isInitialSync, connection));
         }
     });
     /**
@@ -633,21 +854,19 @@ export const makeChatsSocket = (config) => {
         const me = authState.creds.me;
         const isAvailableType = type === 'available';
         if (isAvailableType || type === 'unavailable') {
-            if (!me.name) {
-                logger.warn('no name present, ignoring presence update request...');
-                return;
-            }
             ev.emit('connection.update', { isOnline: isAvailableType });
             if (isAvailableType) {
                 void sendUnifiedSession();
             }
-            await sendNode({
-                tag: 'presence',
-                attrs: {
-                    name: me.name.replace(/@/g, ''),
-                    type
-                }
-            });
+            // WA Web (WACommsInit, WASmaxPresenceAvailabilityRPC) sends <presence type="available"/> on
+            // every connect, with `name` optional. Right after pairing a personal account has no push name
+            // until critical_block syncs, and dropping the presence left the phone showing the linked
+            // device as not connected until some other activity.
+            const attrs = { type };
+            if (me.name) {
+                attrs.name = me.name.replace(/@/g, '');
+            }
+            await sendNode({ tag: 'presence', attrs });
         }
         else {
             const { server } = jidDecode(toJid);
@@ -702,7 +921,7 @@ export const makeChatsSocket = (config) => {
                 groupOnlineCount: attrs.count ? +attrs.count : undefined
             };
         }
-        else if (Array.isArray(content)) {
+        else if (Array.isArray(content) && content[0]) {
             const [firstChild] = content;
             let type = firstChild.tag;
             if (type === 'paused') {
@@ -720,65 +939,63 @@ export const makeChatsSocket = (config) => {
             ev.emit('presence.update', { id: jid, presences: { [participant]: presence } });
         }
     };
-    const appPatch = async (patchCreate) => {
-        const name = patchCreate.type;
+    const appPatch = ev.createBufferedFunction(async (patchCreate) => {
+        const { type: name, index, syncAction, apiVersion } = patchCreate;
         const myAppStateKeyId = authState.creds.myAppStateKeyId;
         if (!myAppStateKeyId) {
             throw new Boom('App state key not present!', { statusCode: 400 });
         }
-        let initial;
-        let encodeResult;
-        await appStatePatchMutex.mutex(async () => {
-            await authState.keys.transaction(async () => {
-                logger.debug({ patch: patchCreate }, 'applying app patch');
-                await resyncAppState([name], false);
-                const { [name]: currentSyncVersion } = await authState.keys.get('app-state-sync-version', [name]);
-                initial = currentSyncVersion ? ensureLTHashStateVersion(currentSyncVersion) : newLTHashState();
-                encodeResult = await encodeSyncdPatch(patchCreate, myAppStateKeyId, initial, getAppStateSyncKey);
-                const { patch, state } = encodeResult;
-                const node = {
-                    tag: 'iq',
-                    attrs: {
-                        to: S_WHATSAPP_NET,
-                        type: 'set',
-                        xmlns: 'w:sync:app:state'
-                    },
-                    content: [
-                        {
-                            tag: 'sync',
-                            attrs: {},
-                            content: [
-                                {
-                                    tag: 'collection',
-                                    attrs: {
-                                        name,
-                                        version: (state.version - 1).toString(),
-                                        return_snapshot: 'false'
-                                    },
-                                    content: [
-                                        {
-                                            tag: 'patch',
-                                            attrs: {},
-                                            content: proto.SyncdPatch.encode(patch).finish()
-                                        }
-                                    ]
-                                }
-                            ]
-                        }
-                    ]
-                };
-                await query(node);
-                await authState.keys.set({ 'app-state-sync-version': { [name]: state } });
-            }, authState?.creds?.me?.id || 'app-patch');
-        });
-        if (config.emitOwnEvents) {
-            const { onMutation } = newAppStateChunkHandler(false);
-            const { mutationMap } = await decodePatches(name, [{ ...encodeResult.patch, version: { version: encodeResult.state.version } }], initial, getAppStateSyncKey, config.options, undefined, logger);
-            for (const key in mutationMap) {
-                onMutation(mutationMap[key]);
+        const connection = appStateConnection;
+        const assertConnection = () => {
+            if (!isAppStateConnectionActive(connection)) {
+                throw new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed });
             }
-        }
-    };
+        };
+        await appStatePatchMutex.mutex(name, async () => {
+            const assignment = name === 'regular' && (index[0] === 'agentChatAssignment' || index[0] === 'deviceAgent');
+            const initial = await syncAppStateCollection(name, false, connection, assignment);
+            assertConnection();
+            if (!initial)
+                throw new Boom('app-state collection is not synchronized', { statusCode: 409 });
+            const { patch, state } = await encodeSyncdPatch(patchCreate, myAppStateKeyId, initial, getAppStateSyncKey);
+            assertConnection();
+            await appStateQuery({
+                tag: 'collection',
+                attrs: { name, version: String(initial.version), return_snapshot: 'false' },
+                content: [{ tag: 'patch', attrs: {}, content: proto.SyncdPatch.encode(patch).finish() }]
+            });
+            assertConnection();
+            const mutation = {
+                index,
+                operation: patchCreate.operation,
+                // round trip through the wire format: SyncActionData.fromObject drops the hand-coded field 97
+                syncAction: decodeSyncActionData(encodeSyncActionData({
+                    index: Buffer.from(JSON.stringify(index)),
+                    value: syncAction,
+                    version: apiVersion
+                }))
+            };
+            if (assignment) {
+                const { agents, chats, updates } = await applyAssignments(initial.chatAssignments, [mutation], signalRepository.lidMapping, authState.creds.me);
+                assertConnection();
+                state.chatAssignments = { agents, chats, complete: !!initial.chatAssignments?.complete };
+                await saveAppState(name, state);
+                if (config.emitOwnEvents) {
+                    for (const update of updates)
+                        emitAssignmentUpdate(ev, update);
+                }
+                return;
+            }
+            await saveAppState(name, state);
+            if (config.emitOwnEvents) {
+                const { onMutation } = newAppStateChunkHandler(false);
+                onMutation(mutation);
+            }
+            else {
+                void messageSecretStore.applySyncAction(mutation);
+            }
+        });
+    });
     /** fetch AB props */
     const fetchProps = async () => {
         const resultNode = await query({
@@ -868,6 +1085,51 @@ export const makeChatsSocket = (config) => {
             contact: null
         }, jid);
     };
+    // A client upgraded after regular synced has MACs but no directory. Check
+    // inside the collection lock so concurrent first reads share one rebuild.
+    const readAssignments = () => appStatePatchMutex.mutex('regular', async () => {
+        const saved = await readAppState('regular');
+        if (saved.chatAssignments?.complete)
+            return saved.chatAssignments;
+        const rebuilt = await syncAppStateCollection('regular', false, appStateConnection, true);
+        if (!rebuilt?.chatAssignments?.complete) {
+            throw new Boom('Business chat assignments are not synchronized', { statusCode: 409 });
+        }
+        return rebuilt.chatAssignments;
+    });
+    /** List synced WhatsApp Business agents, including soft-deleted devices. */
+    const getAgents = async () => (await readAssignments()).agents.map(agent => describeAgent(agent, authState.creds.me));
+    const requireChat = (jid) => {
+        const chat = chatJid(jid);
+        if (!chat)
+            throw new Boom('Invalid chat JID', { statusCode: 400 });
+        return chat;
+    };
+    /** Returns the assigned agent, or undefined if unassigned or awaiting its agent. */
+    const getChatAssignment = async (jid) => {
+        const chat = requireChat(jid);
+        const { agents, chats } = await readAssignments();
+        const id = await assignedAgent(chats, chat, signalRepository.lidMapping);
+        const agent = agents.find(agent => agent.id === id);
+        return agent && describeAgent(agent, authState.creds.me);
+    };
+    /** List the chat JIDs currently assigned to an agent or its ID. */
+    const getAssignedChats = async (agent) => {
+        const id = agentIdOf(agent);
+        const { agents, chats } = await readAssignments();
+        if (!agents.some(agent => agent.id === id))
+            return [];
+        return assignedChats(chats, id, signalRepository.lidMapping);
+    };
+    const setChatAssignment = async (jid, agentId) => {
+        const chat = requireChat(jid);
+        const lid = isPnUser(chat) ? await getLIDForPN(chat, { useUSync: false }) : null;
+        return chatModify({ chatAssignment: { agentId } }, lid || chat);
+    };
+    /** Assign or transfer a WhatsApp Business chat. */
+    const assignChat = async (jid, agent) => setChatAssignment(jid, agentIdOf(agent));
+    /** Clear a WhatsApp Business assignment with an explicit empty agent ID. */
+    const unassignChat = (jid) => setChatAssignment(jid, '');
     /**
      * Adds label
      */
@@ -1024,7 +1286,10 @@ export const makeChatsSocket = (config) => {
                 // All collections will be synced, so clear any blocked ones
                 blockedCollections.clear();
                 logger.info('Doing app state sync');
+                const connection = appStateConnection;
                 await resyncAppState(ALL_WA_PATCH_NAMES, true);
+                if (!isAppStateConnectionActive(connection))
+                    return;
                 // Sync is complete, go online and flush everything
                 syncState = SyncState.Online;
                 logger.info('App state sync complete, transitioning to Online state and flushing buffer');
@@ -1043,12 +1308,18 @@ export const makeChatsSocket = (config) => {
                 signalRepository,
                 shouldProcessHistoryMsg,
                 placeholderResendCache,
+                processedMessageCache,
+                messageSecretStore,
                 ev,
                 creds: authState.creds,
                 keyStore: authState.keys,
                 logger,
-                options: config.options,
-                getMessage
+                options: downloadOptions,
+                getMessage,
+                // Stage 11: thread the per-socket media-CDN host into
+                // history-sync downloads inside processMessage.
+                getMediaHost,
+                upsertType: type
             })
         ]);
         // If the app state key arrives and we are waiting to sync, trigger the sync now.
@@ -1083,6 +1354,7 @@ export const makeChatsSocket = (config) => {
     });
     ev.on('connection.update', ({ connection, receivedPendingNotifications }) => {
         if (connection === 'close') {
+            messageSecretStore.close();
             blockedCollections.clear();
             clearTimeout(historySyncPausedTimeout);
             historySyncPausedTimeout = undefined;
@@ -1163,20 +1435,33 @@ export const makeChatsSocket = (config) => {
             logger.warn({ lid, pn, error }, 'Failed to store LID-PN mapping');
         }
     });
-    registerSocketEndHandler(() => {
+    registerConnectionEndHandler(() => {
+        appStateConnection += 1;
         if (awaitingSyncTimeout) {
             clearTimeout(awaitingSyncTimeout);
             awaitingSyncTimeout = undefined;
         }
+        syncState = SyncState.Connecting;
+        privacySettings = undefined;
+    });
+    registerSocketEndHandler(() => {
         if (!config.placeholderResendCache && placeholderResendCache.close) {
             placeholderResendCache.close();
         }
-        syncState = SyncState.Connecting;
-        privacySettings = undefined;
+        // `processedMessageCache` is always owned by this socket (we
+        // construct it locally; no config override accepts it), so close
+        // its NodeCache timers on teardown to avoid a leak across
+        // disconnect / reconnect cycles. Without this, every reconnect
+        // would allocate a new NodeCache with its own `setInterval`-based
+        // TTL sweeper and the old one would keep running forever.
+        if (processedMessageCache.close) {
+            processedMessageCache.close();
+        }
     });
     return {
         ...sock,
         serverProps,
+        messageSecretStore,
         createCallLink,
         getBotListV2,
         messageMutex,
@@ -1190,13 +1475,22 @@ export const makeChatsSocket = (config) => {
         presenceSubscribe,
         profilePictureUrl,
         fetchBlocklist,
-        resolveUsername,
         fetchStatus,
         fetchDisappearingDuration,
         updateProfilePicture,
         removeProfilePicture,
         updateProfileStatus,
         updateProfileName,
+        getUsername,
+        setUsername,
+        removeUsername,
+        checkUsernameAvailability,
+        setUsernameKey,
+        removeUsernameKey,
+        resolveUsername,
+        fetchUsernames,
+        learnUsernames,
+        applySyncedOwnUsername,
         updateBlockStatus,
         updateDisableLinkPreviewsPrivacy,
         updateCallPrivacy,
@@ -1215,6 +1509,11 @@ export const makeChatsSocket = (config) => {
         addOrEditContact,
         removeContact,
         placeholderResendCache,
+        getAgents,
+        getChatAssignment,
+        getAssignedChats,
+        assignChat,
+        unassignChat,
         addLabel,
         addChatLabel,
         removeChatLabel,

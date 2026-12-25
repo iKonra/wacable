@@ -5,7 +5,7 @@ import type { AnyMessageContent, MediaConnInfo, MessageReceiptType, MessageRelay
 import { MessageRetryManager } from '../Utils/index.js';
 import { type BinaryNode, type JidWithDevice } from '../WABinary/index.js';
 import { USyncQuery } from '../WAUSync/index.js';
-export declare const makeMessagesSocket: (config: SocketConfig) => {
+export declare const makeMessagesSocket: (config: SocketConfig, pendingMessageAcks?: Map<string, any>) => {
     userDevicesCache: import("../Types/index.js").PossiblyExtendedCacheStore | NodeCache<JidWithDevice[]>;
     devicesMutex: {
         mutex<T>(code: () => Promise<T> | T): Promise<T>;
@@ -124,7 +124,7 @@ export declare const makeMessagesSocket: (config: SocketConfig) => {
     removeProfilePicture: (jid: string) => Promise<void>;
     updateProfileStatus: (status: string) => Promise<void>;
     updateProfileName: (name: string) => Promise<void>;
-    resolveUsername: (username: string, key?: string) => Promise<{ lid: string; keyRequired?: undefined } | { keyRequired: true; lid?: undefined } | null>;
+    resolveUsername: (username: string, options?: { key?: string }) => Promise<{ lid: string; username: string; keyRequired?: undefined } | { keyRequired: true; lid?: undefined } | null>;
     updateBlockStatus: (jid: string, action: "block" | "unblock") => Promise<void>;
     updateDisableLinkPreviewsPrivacy: (isPreviewsDisabled: boolean) => Promise<void>;
     updateCallPrivacy: (value: import("../Types/index.js").WAPrivacyCallValue) => Promise<void>;

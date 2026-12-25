@@ -1,12 +1,13 @@
 import { WacableError as Boom } from '../../util/errors.js';
 import { proto } from '../WAProto/index.js';
-import { WAMessageAddressingMode, WAMessageStubType } from '../Types/index.js';
-import { generateMessageIDV2, unixTimestampSeconds } from '../Utils/index.js';
+import { QueryIds, WAMessageAddressingMode, WAMessageStubType, XWAPaths } from '../Types/index.js';
+import { generateMessageIDV2, getGroupMetadataUsernames, unixTimestampSeconds } from '../Utils/index.js';
 import { getBinaryNodeChild, getBinaryNodeChildren, getBinaryNodeChildString, isLidUser, isPnUser, jidEncode, jidNormalizedUser } from '../WABinary/index.js';
 import { makeChatsSocket } from './chats.js';
+import { executeWMexQuery } from './mex.js';
 export const makeGroupsSocket = (config) => {
     const sock = makeChatsSocket(config);
-    const { authState, ev, query, upsertMessage } = sock;
+    const { authState, ev, query, upsertMessage, learnUsernames } = sock;
     const groupQuery = async (jid, type, content) => query({
         tag: 'iq',
         attrs: {
@@ -18,7 +19,9 @@ export const makeGroupsSocket = (config) => {
     });
     const groupMetadata = async (jid) => {
         const result = await groupQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]);
-        return extractGroupMetadata(result);
+        const metadata = extractGroupMetadata(result);
+        learnUsernames(getGroupMetadataUsernames(metadata));
+        return metadata;
     };
     const groupFetchAllParticipating = async () => {
         const result = await query({
@@ -50,6 +53,7 @@ export const makeGroupsSocket = (config) => {
                     content: [groupNode]
                 });
                 data[meta.id] = meta;
+                learnUsernames(getGroupMetadataUsernames(meta));
             }
         }
         // TODO: properly parse LID / PN DATA
@@ -67,8 +71,19 @@ export const makeGroupsSocket = (config) => {
     return {
         ...sock,
         groupMetadata,
-        groupCreate: async (subject, participants) => {
+        groupCreate: async (subject, participants, options = {}) => {
             const key = generateMessageIDV2();
+            const content = participants.map(jid => ({
+                tag: 'participant',
+                attrs: { jid }
+            }));
+            if (options.memberShareGroupHistoryMode) {
+                content.push({
+                    tag: 'member_share_group_history_mode',
+                    attrs: {},
+                    content: options.memberShareGroupHistoryMode
+                });
+            }
             const result = await groupQuery('@g.us', 'set', [
                 {
                     tag: 'create',
@@ -76,10 +91,7 @@ export const makeGroupsSocket = (config) => {
                         subject,
                         key
                     },
-                    content: participants.map(jid => ({
-                        tag: 'participant',
-                        attrs: { jid }
-                    }))
+                    content
                 }
             ]);
             return extractGroupMetadata(result);
@@ -150,8 +162,15 @@ export const makeGroupsSocket = (config) => {
             ]);
             const node = getBinaryNodeChild(result, action);
             const participantsAffected = getBinaryNodeChildren(node, 'participant');
+            // in LID groups `jid` is the participant's LID; WASmaxInGroupsPhoneNumberMixin reads the
+            // PN from `phone_number` on every add/remove/promote/demote result
             return participantsAffected.map(p => {
-                return { status: p.attrs.error || '200', jid: p.attrs.jid, content: p };
+                return {
+                    status: p.attrs.error || '200',
+                    jid: p.attrs.jid,
+                    ...(p.attrs.phone_number ? { phoneNumber: p.attrs.phone_number } : {}),
+                    content: p
+                };
             });
         },
         groupUpdateDescription: async (jid, description) => {
@@ -261,6 +280,40 @@ export const makeGroupsSocket = (config) => {
         groupMemberAddMode: async (jid, mode) => {
             await groupQuery(jid, 'set', [{ tag: 'member_add_mode', attrs: {}, content: mode }]);
         },
+        groupAllowAdminReports: async (jid, allow) => {
+            await groupQuery(jid, 'set', [{ tag: allow ? 'allow_admin_reports' : 'not_allow_admin_reports', attrs: {} }]);
+        },
+        /** Fetches the messages members reported to the group admins. */
+        groupFetchAdminReports: async (jid) => {
+            const result = await groupQuery(jid, 'get', [{ tag: 'reports', attrs: {} }]);
+            return extractGroupAdminReports(result);
+        },
+        /** Reports a group message to the group admins. */
+        groupReportMessageToAdmins: async (jid, messageId) => {
+            if (!messageId) {
+                throw new Boom('messageId is required', { statusCode: 400 });
+            }
+            await groupQuery(jid, 'set', [
+                { tag: 'reports', attrs: {}, content: [{ tag: 'report', attrs: { message_id: messageId } }] }
+            ]);
+        },
+        /**
+         * Sets who may send the recent message history to new members.
+         * WA Web changes this with the MEX mutation WAWebMexUpdateGroupPropertyJobMutation.
+         */
+        groupMemberShareHistoryMode: async (jid, mode) => {
+            const result = await executeWMexQuery({
+                group_id: jid,
+                update: { member_share_group_history_mode: mode === 'all_member_share' ? 'ALL_MEMBER_SHARE' : 'ADMIN_SHARE' }
+            }, QueryIds.GROUP_UPDATE_PROPERTY, XWAPaths.xwa2_group_update_property, sock.query, sock.generateMessageTag);
+            // WAWebMexUpdateGroupPropertyJob: any state other than ACTIVE is a failure
+            if (result?.state && result.state !== 'ACTIVE') {
+                throw new Boom(`group property update failed, group is in ${result.state} state`, {
+                    statusCode: 405,
+                    data: result
+                });
+            }
+        },
         groupJoinApprovalMode: async (jid, mode) => {
             await groupQuery(jid, 'set', [
                 { tag: 'membership_approval_mode', attrs: {}, content: [{ tag: 'group_join', attrs: { state: mode } }] }
@@ -302,6 +355,7 @@ export const extractGroupMetadata = (result) => {
     const groupId = group.attrs.id.includes('@') ? group.attrs.id : jidEncode(group.attrs.id, 'g.us');
     const eph = getBinaryNodeChild(group, 'ephemeral')?.attrs.expiration;
     const memberAddMode = getBinaryNodeChildString(group, 'member_add_mode') === 'all_member_add';
+    const memberShareGroupHistoryMode = getBinaryNodeChildString(group, 'member_share_group_history_mode');
     const metadata = {
         id: groupId,
         notify: group.attrs.notify,
@@ -326,10 +380,13 @@ export const extractGroupMetadata = (result) => {
         linkedParent: getBinaryNodeChild(group, 'linked_parent')?.attrs.jid || undefined,
         restrict: !!getBinaryNodeChild(group, 'locked'),
         announce: !!getBinaryNodeChild(group, 'announcement'),
+        allowAdminReports: !!getBinaryNodeChild(group, 'allow_admin_reports'),
         isCommunity: !!getBinaryNodeChild(group, 'parent'),
         isCommunityAnnounce: !!getBinaryNodeChild(group, 'default_sub_group'),
+        suspended: !!getBinaryNodeChild(group, 'suspended'),
         joinApprovalMode: !!getBinaryNodeChild(group, 'membership_approval_mode'),
         memberAddMode,
+        ...(memberShareGroupHistoryMode ? { memberShareGroupHistoryMode } : {}),
         participants: getBinaryNodeChildren(group, 'participant').map(({ attrs }) => {
             // TODO: Store LID MAPPINGS
             return {
@@ -345,4 +402,21 @@ export const extractGroupMetadata = (result) => {
         ephemeralDuration: eph ? +eph : undefined
     };
     return metadata;
+};
+export const extractGroupAdminReports = (result) => {
+    const reportsNode = getBinaryNodeChild(result, 'reports');
+    if (!reportsNode) {
+        return [];
+    }
+    return getBinaryNodeChildren(reportsNode, 'report')
+        .filter(node => node.attrs.message_id)
+        .map(node => ({
+        messageId: node.attrs.message_id,
+        reporters: getBinaryNodeChildren(node, 'reporter')
+            .filter(child => child.attrs.jid)
+            .map(child => ({
+            jid: child.attrs.jid,
+            timestamp: Number(child.attrs.timestamp) || 0
+        }))
+    }));
 };
