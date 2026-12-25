@@ -55,6 +55,12 @@ describe('hand-checked vectors', () => {
     ]);
   });
 
+  test('text that only looks like a JID comes back exactly as it was', () => {
+    for (const id of ['a@b@c', '1:2:3@s.whatsapp.net', '5491100000001:07@s.whatsapp.net', '5491100000001:300@s.whatsapp.net', '@s.whatsapp.net', 'x_1:2@lid']) {
+      expect(decode(encode({ tag: 'iq', attrs: { id } })).attrs.id).toBe(id);
+    }
+  });
+
   test('a device JID is an AD_JID with domain and device bytes', () => {
     const bytes = encode({ tag: 'iq', attrs: { to: '5491100000001:2@s.whatsapp.net' } });
     expect([...bytes.subarray(4, 7)]).toEqual([TAGS.AD_JID, 0, 2]);

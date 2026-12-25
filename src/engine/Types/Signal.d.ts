@@ -13,6 +13,7 @@ type DecryptSignalProtoOpts = {
     jid: string;
     type: 'pkmsg' | 'msg';
     ciphertext: Uint8Array;
+    sessionScope?: 'status';
 };
 type EncryptMessageOpts = {
     jid: string;

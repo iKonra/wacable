@@ -13,6 +13,7 @@
  *   'statusPosted'  (StatusUpdate)                 a contact posted a status
  *   'statusDeleted' ({ id, from })                 a contact deleted one
  *   'rejected'   ({ id, code })                    the server rejected an outgoing message
+ *   'queuedSent' / 'queuedFailed'                  how a message given to `queue()` ended
  *   'held'       ({ reason, until })               not reconnecting for a while
  *   'logged_out' ({ cause, verified })
  *   'banned'     (info)
@@ -45,6 +46,7 @@ import { assertTransport, timestampMs, toJid, type BlocklistUpdate, type CallEve
 import { AckError, AckTracker, Chat, SentMessage, TimeoutError, contentOf, matches, textOf, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { STATUS_JID, STATUS_TTL_MS, StatusStore, toStatus, toStatusDeleted, type StatusDeleted, type StatusUpdate } from './statuses';
 import { Interactions, INTERACTIONS_FILE, type EventAnswer, type EventState, type Person, type PollState, type ScheduledMessage } from './interactions';
+import { Outbox, OUTBOX_DIR, type QueuedMessage } from './outbox';
 import { JsonFile } from '../util/json-file';
 import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
@@ -143,6 +145,11 @@ export interface SendOptions {
   sendOptions?: Record<string, any>;
 }
 
+export interface QueueOptions extends Omit<SendOptions, 'wait'> {
+  /** give it up if it could not be sent in this time (default 24 h; Infinity: never) */
+  expiresInMs?: number;
+}
+
 export interface PostStatusOptions extends StatusStyle {
   /**
    * Who can see it: phone numbers or JIDs. WhatsApp encrypts a status for each
@@ -237,6 +244,10 @@ export interface LineEvents {
   /** a contact deleted a status before it expired */
   statusDeleted: [info: StatusDeleted];
   rejected: [info: { id: string; code: string }];
+  /** a message given to `queue()` went out */
+  queuedSent: [info: { queued: QueuedMessage; message: WaMessage | undefined }];
+  /** a message given to `queue()` will not be sent: `error` says why (a SendGuard rule that does not lift by itself, `EXPIRED`, `LOGGED_OUT`…) */
+  queuedFailed: [info: { queued: QueuedMessage; error: Error & { code?: string } }];
   held: [info: { reason: CloseReason; until: number }];
   logged_out: [info: { cause: LogoutCause; verified: boolean }];
   banned: [info: CloseInfo];
@@ -334,6 +345,7 @@ export class Line extends EventEmitter<LineEvents> {
   /** polls, events and scheduled messages, saved next to the session */
   private _interactions: Interactions;
   private _interactionsFile: JsonFile;
+  private _outbox: Outbox;
   private _usernames = new Map<string, { id: string; at: number }>();
   /** messages already handed over: a drop before our receipt got out makes WhatsApp deliver them again */
   private _seen = new Set<string>();
@@ -371,6 +383,16 @@ export class Line extends EventEmitter<LineEvents> {
     this._interactions = new Interactions(() => this._interactionsFile.touch());
     this._interactionsFile = new JsonFile({ file: path.join(authDir, INTERACTIONS_FILE), delayMs: 1000, snapshot: () => this._interactions.snapshot(), logger: this.logger });
     this._interactionsFile.load((data) => this._interactions.restore(data));
+    this._outbox = new Outbox({
+      dir: path.join(authDir, OUTBOX_DIR), codec: this.transport.protoCodec, logger,
+      session: () => (this.state === 'open' ? this.connectedAt : 0),
+      send: ({ chat }, { content, options }) => this._send(chat, content, options),
+      onSent: (queued, message) => this._report('queuedSent', { queued, message }),
+      onFailed: (queued, error) => {
+        this.logger.warn({ lineId: this.id, id: queued.id, err: error.message }, 'a queued message was not sent');
+        this._report('queuedFailed', { queued, error });
+      }
+    });
     if (sendGuard && persistSendGuard) {
       this._guardStore = new GuardStore({ file: path.join(authDir, GUARD_FILE), lineId: this.id, guard: sendGuard, logger });
       this._guardStore.load();
@@ -385,6 +407,15 @@ export class Line extends EventEmitter<LineEvents> {
   }
 
   // ---- metadata kept next to the session (linkedAt, phone) ----
+  /** Emits from a background task: a listener that throws is a HANDLER_FAILED warning too. */
+  private _report<E extends 'queuedSent' | 'queuedFailed'>(event: E, info: LineEvents[E][0]): void {
+    try {
+      (this as EventEmitter).emit(event, info);
+    } catch (err) {
+      this[EventEmitter.captureRejectionSymbol](err as Error, event);
+    }
+  }
+
   private _readMeta(): { linkedAt?: number; phone?: string | null } {
     try { return JSON.parse(fs.readFileSync(path.join(this.authDir, META_FILE), 'utf8')) || {}; } catch { return {}; }
   }
@@ -556,6 +587,7 @@ export class Line extends EventEmitter<LineEvents> {
     if (this.connLog) this.connLog.record({ t: 'open', lineId: this.id, downMs, proxy: proxyLabel(this.proxy) });
     this.emit('open', { me: this.me, linkedNow });
     this._replayJournal();
+    this._outbox.wake();
   }
 
   private _teardown(): void {
@@ -614,6 +646,7 @@ export class Line extends EventEmitter<LineEvents> {
         if (this.clearAuthOnLogout && this._auth) {
           await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard()]);
           this._interactions.restore({ v: 1 });
+          await this._outbox.clear(lineError('LOGGED_OUT', 'The line was unlinked before sending it'));
           await this._auth.clear().catch(() => {});
         }
         this._meta = {};
@@ -859,6 +892,29 @@ export class Line extends EventEmitter<LineEvents> {
     const body = typeof content === 'string' ? { text: content } : content;
     return this._waitingOut(wait, () => this._send(chat, body, opts));
   }
+
+  /**
+   * Leaves a message to be sent as soon as it can: when the line is connected
+   * and SendGuard allows it, also after a restart. Resolves once it is saved,
+   * not once it is sent: `queuedSent` or `queuedFailed` says how it ended. In
+   * order within each chat.
+   *
+   * The content is saved as it is (a Buffer included; a stream cannot be), and
+   * `{ url: 'file' }` is read when it is sent.
+   */
+  async queue(chat: string, content: string | Record<string, any>, { expiresInMs = 24 * 60 * 60 * 1000, ...options }: QueueOptions = {}): Promise<QueuedMessage> {
+    if (chat === STATUS_JID) throw new TypeError('queue: statuses cannot be queued; postStatus() has { wait }');
+    if (!(expiresInMs > 0)) throw new TypeError('queue: expiresInMs must be a positive number');
+    const jid = chat.startsWith('@') ? chat : toJid(chat); // a bad number is reported here, not hours later
+    if (this.state === 'logged_out' || this.state === 'banned') throw lineError('LINE_OFFLINE', `The line is ${this.state === 'banned' ? 'banned' : 'logged out'}`);
+    return this._outbox.add(jid, { content: typeof content === 'string' ? { text: content } : content, options }, expiresInMs);
+  }
+
+  /** What `queue()` accepted and has not been sent yet, oldest first. */
+  get queued(): QueuedMessage[] { return this._outbox.list; }
+
+  /** Takes a message out of the queue. False if it is too late. */
+  unqueue(queued: string | Pick<QueuedMessage, 'id'>): Promise<boolean> { return this._outbox.cancel(typeof queued === 'string' ? queued : queued.id); }
 
   /** Runs `fn` again when SendGuard says how long its block lasts, while `wait` allows it. */
   private async _waitingOut<T>(wait: number | boolean, fn: () => Promise<T>): Promise<T> {
@@ -1419,6 +1475,7 @@ export class Line extends EventEmitter<LineEvents> {
     const conn = this._conn;
     this._conn = null;
     if (conn) conn.end();
+    this._outbox.pause();
     await Promise.all([this._guardStore?.flush(), this._interactionsFile.flush()]);
   }
 
@@ -1432,6 +1489,7 @@ export class Line extends EventEmitter<LineEvents> {
     this._conn = null;
     await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard()]);
     this._interactions.restore({ v: 1 });
+    await this._outbox.clear(lineError('LOGGED_OUT', 'The line was unlinked before sending it'));
     if (this._auth) await this._auth.clear().catch(() => {});
     this._meta = {};
     this._setState('logged_out');

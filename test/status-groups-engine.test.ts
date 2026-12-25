@@ -3,8 +3,11 @@
  * goes on the wire, and whether another account's engine can read it.
  */
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { account, logger, stubSocket, type Account } from './engine-harness';
+import { tmpDir } from './helpers';
+import { Outbox } from '../src/line/outbox';
 import vectors from './fixtures/sealed-baileys-7.3.0.json';
 
 const state = vi.hoisted(() => ({ sock: null as any }));
@@ -17,7 +20,7 @@ const { decryptMessageNode } = await import('../src/engine/Utils/decode-wa-messa
 // @ts-ignore engine JS module
 const { processHistoryMessage } = await import('../src/engine/Utils/history.js');
 const { proto, DEFAULT_CONNECTION_CONFIG } = await import('../src/engine/index.js');
-const { openAnswer, toCreatedGroup } = await import('../src/transport/native');
+const { createNativeTransport, openAnswer, toCreatedGroup } = await import('../src/transport/native');
 // @ts-ignore engine JS module
 const { openScheduledMessage } = await import('../src/engine/Utils/scheduled-messages.js');
 const { toStatus, toStatusDeleted } = await import('../src/line/statuses');
@@ -206,4 +209,23 @@ test('username lookup: found, needs a key, nobody', async () => {
   expect(await sock.resolveUsername('ana')).toEqual({ keyRequired: true });
   answers.usync = user({}, { type: 'out' });
   expect(await sock.resolveUsername('nobody')).toBeNull();
+});
+
+test('a queued message goes out with the id it was given, and quotes what it was told to', async () => {
+  const bot = account('5491100000009', '900', 5), ana = account('5491100000001', '100');
+  const { sock, sent } = server(bot, [account('5491100000009', '900'), ana]);
+  const quoted = { key: { remoteJid: ana.pn, id: 'Q1', fromMe: false }, message: { conversation: 'how much?' } };
+  let went: any;
+  const box = new Outbox({
+    dir: path.join(tmpDir(), 'outbox'), codec: createNativeTransport().protoCodec, logger, session: () => 1,
+    send: (q, { content, options }) => sock.sendMessage(q.chat, content as any, options.sendOptions) as any,
+    onSent: (q, message) => { went = { q, message }; }, onFailed: (_q, err) => { throw err; }
+  });
+  const { id } = await box.add(ana.pn, { content: { text: '100' }, options: { sendOptions: { quoted } } }, Infinity);
+  await vi.waitFor(() => expect(went).toBeDefined());
+  expect(went.message.key.id).toBe(id);
+  const stanza = sent.find((n: any) => n.tag === 'message');
+  expect(stanza.attrs.id).toBe(id);
+  const { message } = await read(deliverPrivate(stanza, bot, ana), ana);
+  expect(message.extendedTextMessage).toMatchObject({ text: '100', contextInfo: { stanzaId: 'Q1', quotedMessage: { conversation: 'how much?' } } });
 });

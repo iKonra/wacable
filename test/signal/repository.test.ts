@@ -1,6 +1,10 @@
 // End to end through the engine's Signal repository (the code the socket
 // calls), now running on wacable's own Signal implementation.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { expect, test } from 'vitest';
+import { useFileAuthState } from '../../src';
 // @ts-ignore engine JS module
 import { makeSignalRepository } from '../../src/engine/Signal/repository.js';
 // @ts-ignore engine JS module
@@ -126,4 +130,75 @@ test('a failing session read propagates instead of looking like "no session"', a
   await expect(alice.repo.getSessionInfo(bob.jid)).rejects.toThrow('EIO');
   expect(alice.keys.data.session).toBeDefined();
   expect(Object.keys(alice.keys.data.session!)).toHaveLength(1);
+});
+
+// ---- sessions in their real folder ----
+
+const folder = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wacable-signal-'));
+const ALICE = '5491100000001@s.whatsapp.net';
+
+test('when a contact gets a LID, the sessions of all their devices move to it', async () => {
+  const dir = folder();
+  try {
+    const { state } = await useFileAuthState(dir, { createCreds: initAuthCreds });
+    const repo = makeSignalRepository({ creds: state.creds as any, keys: transactional(state.keys) }, logger);
+    const phones = [0, 3].map((n) => ({ n, dev: device('5491100000001') }));
+    for (const { n, dev } of phones) await repo.injectE2ESession({ jid: `5491100000001${n ? `:${n}` : ''}@s.whatsapp.net`, session: dev.bundle() });
+    await repo.injectE2ESession({ jid: '5491100000002@s.whatsapp.net', session: device('5491100000002').bundle() });
+
+    // no device list is stored: the folder is the only record of device 3
+    expect(await repo.migrateSession(ALICE, '777@lid')).toEqual({ migrated: 2, skipped: 0, total: 2 });
+    expect((await list(state.keys)).sort()).toEqual(['5491100000002.0', '777_1.0', '777_1.3']);
+    for (const { n, dev } of phones) {
+      const sent = await repo.encryptMessage({ jid: `777${n ? `:${n}` : ''}@lid`, data: Buffer.from('hola') });
+      expect(Buffer.from(await dev.repo.decryptMessage({ jid: '5490000000001@s.whatsapp.net', ...sent })).toString()).toBe('hola');
+    }
+    // a session that already lives under the LID is newer: it is not replaced
+    await repo.injectE2ESession({ jid: ALICE, session: device('5491100000001').bundle() });
+    expect(await repo.migrateSession(ALICE, '777@lid')).toMatchObject({ migrated: 0, skipped: 1 });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+const list = async (keys: any) => { const ids: string[] = []; for await (const id of keys.listIds('session')) ids.push(id); return ids; };
+
+test('a session file nobody can read is a new session, not a crash', async () => {
+  // what a folder last used by Baileys 7.3.0 holds: its core writes sessions as bytes
+  const alice = device('5491100000001'), bob = device('5491100000002');
+  await alice.repo.injectE2ESession({ jid: bob.jid, session: bob.bundle() });
+  alice.keys.data.session!['5491100000002.0'] = Buffer.from([10, 3, 1, 2, 3, 0xff]);
+  expect(await alice.repo.validateSession(bob.jid)).toMatchObject({ exists: false });
+  await alice.repo.injectE2ESession({ jid: bob.jid, session: bob.bundle() });
+  const sent = await alice.repo.encryptMessage({ jid: bob.jid, data: Buffer.from('de nuevo') });
+  expect(Buffer.from(await bob.repo.decryptMessage({ jid: alice.jid, ...sent })).toString()).toBe('de nuevo');
+});
+
+test('statuses on a ratchet of their own do not disturb the chat', async () => {
+  const alice = device('5491100000001'), statusAlice = device('5491100000001'), bob = device('5491100000002');
+  bob.keys.data['pre-key']!['2'] = bob.keys.data['pre-key']!['1'];
+  await alice.repo.injectE2ESession({ jid: bob.jid, session: bob.bundle() });
+  const chat = await alice.repo.encryptMessage({ jid: bob.jid, data: Buffer.from('chat') });
+  await bob.repo.decryptMessage({ jid: alice.jid, ...chat });
+
+  // the same person (same identity) opens a second session, for statuses
+  Object.assign(statusAlice.creds, { signedIdentityKey: alice.creds.signedIdentityKey, registrationId: alice.creds.registrationId });
+  const bundle = { ...bob.bundle(), preKey: { ...bob.bundle().preKey, keyId: 2 } };
+  await statusAlice.repo.injectE2ESession({ jid: bob.jid, session: bundle });
+  const status = await statusAlice.repo.encryptMessage({ jid: bob.jid, data: Buffer.from('estado') });
+  expect(Buffer.from(await bob.repo.decryptMessage({ jid: alice.jid, ...status, sessionScope: 'status' })).toString()).toBe('estado');
+  expect(Object.keys(bob.keys.data.session!).sort()).toEqual(['5491100000001.0', '5491100000001.0_status']);
+
+  const next = await alice.repo.encryptMessage({ jid: bob.jid, data: Buffer.from('sigue') });
+  expect(Buffer.from(await bob.repo.decryptMessage({ jid: alice.jid, ...next })).toString()).toBe('sigue');
+  // and a status sealed with the chat session is read too
+  const mixed = await alice.repo.encryptMessage({ jid: bob.jid, data: Buffer.from('estado por el chat') });
+  if (mixed.type === 'pkmsg') expect(Buffer.from(await bob.repo.decryptMessage({ jid: alice.jid, ...mixed, sessionScope: 'status' })).toString()).toBe('estado por el chat');
+});
+
+test('a group key for something that is not a group is refused', async () => {
+  const alice = device('5491100000001'), bob = device('5491100000002');
+  const { senderKeyDistributionMessage } = await alice.repo.encryptGroupMessage({ group: '1@g.us', meId: alice.jid, data: Buffer.from('x') });
+  for (const groupId of ['../../creds', '5491100000003@s.whatsapp.net', '1@g.us::x']) {
+    await expect(bob.repo.processSenderKeyDistributionMessage({ authorJid: alice.jid, item: { groupId, axolotlSenderKeyDistributionMessage: senderKeyDistributionMessage } })).rejects.toThrow(/Invalid group ID/);
+  }
+  expect(bob.keys.data['sender-key']).toBeUndefined();
 });

@@ -7,9 +7,10 @@
 import { describe, expect, test } from 'vitest';
 import fs from 'node:fs';
 import { makeNoiseHandler } from '../src/engine/Utils/noise-handler.js';
-import { Curve } from '../src/engine/Utils/crypto.js';
+import { aesEncryptGCM, Curve, hkdf } from '../src/engine/Utils/crypto.js';
 import { proto } from '../src/engine/WAProto/index.js';
-import { NOISE_WA_HEADER } from '../src/engine/Defaults/index.js';
+import { NOISE_MODE, NOISE_WA_HEADER, WA_CERT_DETAILS } from '../src/engine/Defaults/index.js';
+import { encodeBinaryNode } from '../src/engine/WABinary/encode.js';
 import { noopLogger } from '../src/util/logger';
 
 type Pair = { private: Buffer; public: Buffer };
@@ -61,4 +62,51 @@ describe('noise server authentication', () => {
     chain.leaf = null;
     expect(handshake(keyPair(), proto.CertChain.encode(chain).finish())).toThrow('invalid noise leaf certificate');
   });
+});
+
+test('an incomplete server hello is refused before touching any key', () => {
+  const client = makeNoiseHandler({ keyPair: keyPair(), NOISE_HEADER: NOISE_WA_HEADER, logger: noopLogger } as any);
+  for (const hello of [undefined, {}, { ephemeral: Buffer.alloc(32), static: Buffer.alloc(48) }]) {
+    expect(() => client.processHandshake({ serverHello: hello } as any, Curve.generateKeyPair())).toThrow('invalid noise server hello');
+  }
+});
+
+test('what the server says before our handshake is reported as sent waits, and is read in order', async () => {
+  // a chain of our own, trusted for this test only
+  const root = keyPair(), middle = keyPair(), server = keyPair(), login = keyPair(), ephemeral = keyPair();
+  const { Details } = proto.CertChain.NoiseCertificate;
+  const cert = (by: Pair, details: object) => { const d = Details.encode(details).finish(); return { details: d, signature: Curve.sign(by.private, d) }; };
+  const chain = proto.CertChain.encode({
+    intermediate: cert(root, { serial: 1, issuerSerial: WA_CERT_DETAILS.SERIAL, key: middle.public }),
+    leaf: cert(middle, { serial: 2, issuerSerial: 1, key: server.public })
+  }).finish();
+  const genuine = WA_CERT_DETAILS.PUBLIC_KEY;
+  (WA_CERT_DETAILS as any).PUBLIC_KEY = root.public;
+  try {
+    const client = makeNoiseHandler({ keyPair: ephemeral, NOISE_HEADER: NOISE_WA_HEADER, logger: noopLogger } as any);
+    const hello = serverHello(ephemeral, server, chain);
+    client.processHandshake({ serverHello: hello } as any, login as any);
+
+    // the key the server writes with: the same three secrets, in the same order
+    let salt: Uint8Array = Buffer.from(NOISE_MODE), read: Uint8Array = salt;
+    const secrets = [hello.ephemeral, server.public].map((pub) => Curve.sharedKey(ephemeral.private, pub));
+    for (const secret of [...secrets, Curve.sharedKey(login.private, hello.ephemeral), Buffer.alloc(0)]) {
+      const out = hkdf(secret, 64, { salt: Buffer.from(salt), info: '' });
+      [salt, read] = [out.subarray(0, 32), out.subarray(32)];
+    }
+    const sealed = ['1', '2'].map((id, counter) => {
+      const iv = Buffer.alloc(12);
+      iv.writeUInt32BE(counter, 8);
+      const body = aesEncryptGCM(encodeBinaryNode({ tag: 'success', attrs: { id } }), read, iv, Buffer.alloc(0));
+      return Buffer.concat([Buffer.from([0, body.length >> 8, body.length & 0xff]), body]);
+    });
+    const seen: string[] = [];
+    await client.decodeFrame(sealed[0]!, (f: any) => seen.push(f.attrs.id));
+    await client.decodeFrame(sealed[1]!, (f: any) => seen.push(f.attrs.id));
+    expect(seen).toEqual([]); // held: there are no transport keys yet
+    await client.finishInit();
+    expect(seen).toEqual(['1', '2']);
+  } finally {
+    (WA_CERT_DETAILS as any).PUBLIC_KEY = genuine;
+  }
 });

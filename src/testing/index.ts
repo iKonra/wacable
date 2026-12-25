@@ -517,7 +517,7 @@ export class FakeWhatsApp {
 
   private deliver(conn: FakeConnection, jid: string, content: Record<string, any>, opts?: Record<string, any>): WaMessage {
     const msg: ReceivedMessage = {
-      key: { remoteJid: jid, id: this.nextId('OUT'), fromMe: true },
+      key: { remoteJid: jid, id: opts?.messageId ?? this.nextId('OUT'), fromMe: true },
       message: toMessage(content),
       messageTimestamp: Math.floor(Date.now() / 1000),
       content,
