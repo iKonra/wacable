@@ -1,11 +1,13 @@
 /**
- * The two Signal wire messages, encoded by hand (a few dozen lines instead of
+ * The Signal wire messages, encoded by hand (a few dozen lines instead of
  * a protobuf runtime). Fields are written in field-number order, exactly as
  * protobuf encoders do, so the bytes match other implementations.
  *
  *   WhisperMessage        { 1 ephemeralKey, 2 counter, 3 previousCounter, 4 ciphertext }
  *   PreKeyWhisperMessage  { 1 preKeyId, 2 baseKey, 3 identityKey, 4 message,
  *                           5 registrationId, 6 signedPreKeyId }
+ *   SenderKeyMessage     { 1 id, 2 iteration, 3 ciphertext }
+ *   SenderKeyDistributionMessage { 1 id, 2 iteration, 3 chainKey, 4 signingKey }
  */
 
 export interface WhisperMessage {
@@ -22,6 +24,19 @@ export interface PreKeyWhisperMessage {
   message: Buffer;
   registrationId?: number;
   signedPreKeyId: number;
+}
+
+export interface SenderKeyMessage {
+  id: number;
+  iteration: number;
+  ciphertext: Buffer;
+}
+
+export interface SenderKeyDistributionMessage {
+  id: number;
+  iteration: number;
+  chainKey: Buffer;
+  signingKey: Buffer;
 }
 
 class Writer {
@@ -160,4 +175,22 @@ export function decodePreKeyWhisperMessage(buf: Uint8Array): PreKeyWhisperMessag
     registrationId: num(f, 5),
     signedPreKeyId: num(f, 6) ?? 0,
   };
+}
+
+export function encodeSenderKeyMessage(m: SenderKeyMessage): Buffer {
+  return new Writer().uint32(1, m.id).uint32(2, m.iteration).bytes(3, m.ciphertext).finish();
+}
+
+export function decodeSenderKeyMessage(buf: Uint8Array): SenderKeyMessage {
+  const f = decodeFields(buf);
+  return { id: num(f, 1) ?? 0, iteration: num(f, 2) ?? 0, ciphertext: bin(f, 3) ?? Buffer.alloc(0) };
+}
+
+export function encodeSenderKeyDistributionMessage(m: SenderKeyDistributionMessage): Buffer {
+  return new Writer().uint32(1, m.id).uint32(2, m.iteration).bytes(3, m.chainKey).bytes(4, m.signingKey).finish();
+}
+
+export function decodeSenderKeyDistributionMessage(buf: Uint8Array): SenderKeyDistributionMessage {
+  const f = decodeFields(buf);
+  return { id: num(f, 1) ?? 0, iteration: num(f, 2) ?? 0, chainKey: bin(f, 3) ?? Buffer.alloc(0), signingKey: bin(f, 4) ?? Buffer.alloc(0) };
 }

@@ -2,9 +2,6 @@
 import * as signal from '../../signal/index.js';
 import { generateSignalPubKey } from '../Utils/crypto.js';
 import { isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, jidDecode, jidEncode, WAJIDDomains } from '../WABinary/index.js';
-import { SenderKeyName } from './Group/sender-key-name.js';
-import { SenderKeyRecord } from './Group/sender-key-record.js';
-import { GroupCipher, GroupSessionBuilder, SenderKeyDistributionMessage } from './Group/index.js';
 import { LIDMappingStore } from './lid-mapping.js';
 /** The sender's identity key and the base key of a PreKeyWhisperMessage, or undefined when it is not one. */
 function readPkmsg(ciphertext) {
@@ -48,7 +45,17 @@ export function makeSignalRepository(auth, logger, pnToLIDFunc) {
         const id = addr.toString();
         return parsedKeys.transactWith({ records: [{ type: 'session', id }, { type: 'session', id: statusRow(id) }, { type: 'identity-key', id }] }, work);
     };
-    const withSenderKey = (senderName, work) => parsedKeys.transactWith({ records: [{ type: 'sender-key', id: senderName.toString() }] }, work);
+    /** Runs `work` on a member's record for a group, saved afterwards if it did not fail. */
+    const withSenderKey = (group, jid, work) => {
+        const id = signal.senderKeyName(group, jidToSignalProtocolAddress(jid));
+        return parsedKeys.transactWith({ records: [{ type: 'sender-key', id }] }, async () => {
+            const { [id]: saved } = await parsedKeys.get('sender-key', [id]);
+            const record = signal.SenderKeyRecord.deserialize(saved);
+            const result = work(record);
+            await parsedKeys.set({ 'sender-key': { [id]: record.serialize() } });
+            return result;
+        });
+    };
     // Sessions stored before device lists were kept: the session ids are the only
     // record of which devices we talk to. Read once, on the first migration that needs it.
     let devicesByPhone;
@@ -71,24 +78,11 @@ export function makeSignalRepository(auth, logger, pnToLIDFunc) {
         }));
         return (await devicesByPhone).get(user);
     };
-    const ensureSenderKeyAndCreateSkdm = async (group, meId) => {
-        const senderName = jidToSignalSenderKeyName(group, meId);
-        const senderNameStr = senderName.toString();
-        const { [senderNameStr]: senderKey } = await auth.keys.get('sender-key', [senderNameStr]);
-        if (!senderKey) {
-            await storage.storeSenderKey(senderName, new SenderKeyRecord());
-        }
-        const skdm = await new GroupSessionBuilder(storage).create(senderName);
-        return { senderName, skdm };
-    };
     const repository = {
         decryptGroupMessage({ group, authorJid, msg }) {
-            const senderName = jidToSignalSenderKeyName(group, authorJid);
-            const cipher = new GroupCipher(storage, senderName);
-            return withSenderKey(senderName, () => cipher.decrypt(msg));
+            return withSenderKey(group, authorJid, record => record.decrypt(msg));
         },
         async processSenderKeyDistributionMessage({ item, authorJid }) {
-            const builder = new GroupSessionBuilder(storage);
             if (!item.groupId) {
                 throw new Error('Group ID is required for sender key distribution message');
             }
@@ -96,9 +90,7 @@ export function makeSignalRepository(auth, logger, pnToLIDFunc) {
             if (!SENDER_KEY_GROUP_ID.test(item.groupId)) {
                 throw new Error('Invalid group ID in sender key distribution message');
             }
-            const senderName = jidToSignalSenderKeyName(item.groupId, authorJid);
-            const senderMsg = new SenderKeyDistributionMessage(null, null, null, null, item.axolotlSenderKeyDistributionMessage);
-            return withSenderKey(senderName, () => builder.process(senderName, senderMsg));
+            return withSenderKey(item.groupId, authorJid, record => record.accept(item.axolotlSenderKeyDistributionMessage));
         },
         /** Statuses can come on a ratchet of their own (`sessionScope: 'status'`). */
         supportsStatusSessions: true,
@@ -147,21 +139,17 @@ export function makeSignalRepository(auth, logger, pnToLIDFunc) {
             });
         },
         async encryptGroupMessage({ group, meId, data }) {
-            return withSenderKey(jidToSignalSenderKeyName(group, meId), async () => {
-                const { senderName, skdm } = await ensureSenderKeyAndCreateSkdm(group, meId);
-                const ciphertext = await new GroupCipher(storage, senderName).encrypt(data);
-                return { ciphertext, senderKeyDistributionMessage: skdm.serialize() };
+            return withSenderKey(group, meId, record => {
+                const senderKeyDistributionMessage = record.distribute();
+                return { ciphertext: record.encrypt(data), senderKeyDistributionMessage };
             });
         },
         async getSenderKeyDistributionMessage({ group, meId }) {
-            return withSenderKey(jidToSignalSenderKeyName(group, meId), async () => {
-                const { skdm } = await ensureSenderKeyAndCreateSkdm(group, meId);
-                return skdm.serialize();
-            });
+            return withSenderKey(group, meId, record => record.distribute());
         },
         async hasSenderKey({ group, meId }) {
-            const senderName = jidToSignalSenderKeyName(group, meId).toString();
-            const { [senderName]: key } = await auth.keys.get('sender-key', [senderName]);
+            const id = signal.senderKeyName(group, jidToSignalProtocolAddress(meId));
+            const { [id]: key } = await auth.keys.get('sender-key', [id]);
             return !!key;
         },
         async getSessionInfo(jid) {
@@ -280,9 +268,6 @@ const jidToSignalProtocolAddress = (jid) => {
     }
     return new signal.ProtocolAddress(signalUser, finalDevice);
 };
-const jidToSignalSenderKeyName = (group, user) => {
-    return new SenderKeyName(group, jidToSignalProtocolAddress(user));
-};
 /** The LID address of a phone number address, when the mapping is known. */
 async function resolveLIDSignalAddress(id, lidMapping) {
     const [deviceId, device] = id.split('.');
@@ -359,19 +344,6 @@ function signalStorage({ creds, keys }, logger, row) {
                 privKey: Buffer.from(key.keyPair.private),
                 pubKey: Buffer.from(key.keyPair.public)
             };
-        },
-        loadSenderKey: async (senderKeyName) => {
-            const keyId = senderKeyName.toString();
-            const { [keyId]: key } = await keys.get('sender-key', [keyId]);
-            if (key) {
-                return SenderKeyRecord.deserialize(key);
-            }
-            return new SenderKeyRecord();
-        },
-        storeSenderKey: async (senderKeyName, key) => {
-            const keyId = senderKeyName.toString();
-            const serialized = JSON.stringify(key.serialize());
-            await keys.set({ 'sender-key': { [keyId]: Buffer.from(serialized, 'utf-8') } });
         },
         getOurRegistrationId: () => creds.registrationId,
         getOurIdentity: () => {
