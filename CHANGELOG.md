@@ -2,6 +2,10 @@
 
 ## 0.8.0 — 2026-12-25
 
+**Upgrade if you use 0.5.0 or earlier.** This includes everything under 0.7.0,
+which was not published to npm on its own and closes four known
+vulnerabilities.
+
 What people ask Baileys for and it does not have yet, and the parts where it
 was faster. Tested engine to engine and with Baileys 7.3.0 itself; not with
 real phones.
