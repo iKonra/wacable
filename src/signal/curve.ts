@@ -114,17 +114,6 @@ function mod(a: bigint, m: bigint): bigint {
   return r >= 0n ? r : r + m;
 }
 
-function modPow(base: bigint, exp: bigint, m: bigint): bigint {
-  let result = 1n;
-  base = mod(base, m);
-  while (exp > 0n) {
-    if (exp & 1n) result = (result * base) % m;
-    base = (base * base) % m;
-    exp >>= 1n;
-  }
-  return result;
-}
-
 function sha512(...parts: Uint8Array[]): Buffer {
   const h = createHash('sha512');
   for (const part of parts) h.update(part);
@@ -133,6 +122,31 @@ function sha512(...parts: Uint8Array[]): Buffer {
 
 const HASH1_PREFIX = Buffer.concat([Buffer.of(0xfe), Buffer.alloc(31, 0xff)]);
 
+/** The scalar and Edwards public key a private key signs with: the slow half of a signature, and a group signs every message with the same one. */
+const signingKeys = new Map<string, { a: bigint; A: Buffer }>();
+const SIGNING_KEYS_MAX = 64;
+
+function signingKey(privKey: Uint8Array): { a: bigint; A: Buffer } {
+  const id = toBuffer(privKey).toString('base64');
+  let key = signingKeys.get(id);
+  if (key) signingKeys.delete(id); // back in as the newest
+  else {
+    const clamped = Buffer.from(privKey);
+    clamped[0]! &= 248;
+    clamped[31]! &= 127;
+    clamped[31]! |= 64;
+    const k = mod(bytesToNumberLE(clamped), Q);
+    const A = Buffer.from(ed25519.Point.BASE.multiply(k).toBytes());
+    // XEdDSA: the public Edwards key always has sign bit 0, so negate the
+    // scalar when the computed point has it set.
+    key = { a: A[31]! & 0x80 ? mod(-k, Q) : k, A };
+    A[31]! &= 0x7f;
+  }
+  signingKeys.set(id, key);
+  if (signingKeys.size > SIGNING_KEYS_MAX) signingKeys.delete(signingKeys.keys().next().value!);
+  return key;
+}
+
 /**
  * XEdDSA signature (64 bytes) of `message` with an X25519 private key.
  * `random` (64 bytes) is only for deterministic tests; leave it out.
@@ -140,17 +154,7 @@ const HASH1_PREFIX = Buffer.concat([Buffer.of(0xfe), Buffer.alloc(31, 0xff)]);
 export function calculateSignature(privKey: Uint8Array, message: Uint8Array, random?: Uint8Array): Buffer {
   assertPrivateKey(privKey);
   if (!(message instanceof Uint8Array)) throw new Error('Invalid message');
-  const clamped = Buffer.from(privKey);
-  clamped[0]! &= 248;
-  clamped[31]! &= 127;
-  clamped[31]! |= 64;
-  const k = mod(bytesToNumberLE(clamped), Q);
-  const E = ed25519.Point.BASE.multiply(k);
-  const A = Buffer.from(E.toBytes());
-  // XEdDSA: the public Edwards key always has sign bit 0, so negate the
-  // scalar when the computed point has it set.
-  const a = A[31]! & 0x80 ? mod(-k, Q) : k;
-  A[31]! &= 0x7f;
+  const { a, A } = signingKey(privKey);
   const Z = random ?? randomBytes(64);
   if (Z.length !== 64) throw new Error('XEdDSA random must be 64 bytes');
   const r = mod(bytesToNumberLE(sha512(HASH1_PREFIX, numberToBytesLE(a), message, Z)), Q);
@@ -175,7 +179,7 @@ function edwardsKey(u: Buffer, signBit: number): KeyObject | null {
   let key: KeyObject | null = null;
   const uNum = bytesToNumberLE(u) & ((1n << 255n) - 1n);
   if (uNum < P && uNum !== P - 1n) {
-    const y = mod((uNum - 1n) * modPow(uNum + 1n, P - 2n, P), P);
+    const y = mod((uNum - 1n) * ed25519.Point.Fp.inv(uNum + 1n), P);
     const A = numberToBytesLE(y);
     A[31]! |= signBit;
     try {
