@@ -1,7 +1,7 @@
 # Coming from Baileys
 
-wacable's protocol engine started as a copy of Baileys 7.0.1, so messages look
-the same. What changes is everything around the socket: you stop writing the
+wacable's protocol engine is derived from Baileys 7.3.0, so messages look the
+same. What changes is everything around the socket: you stop writing the
 reconnect loop.
 
 ## 1. Move the session
@@ -50,6 +50,8 @@ keys are behind, and some messages would not decrypt.
 | `sock.groupMetadata`, `groupParticipantsUpdate`, `groupAcceptInvite` | `line.groupInfo`, `addToGroup` / `removeFromGroup` / `makeAdmin`, `joinGroup` |
 | `sock.sendMessage(jid, { poll })`, and decrypting the votes | `line.sendPoll(chat, question, options)`, `line.on('pollVote', …)` |
 | `sock.sendMessage(jid, { event })` | `line.sendEvent(chat, { name, start })`, `line.on('eventAnswer', …)` |
+| `{ pollVote }`, `{ eventResponse }` | `line.vote(poll, 'Sushi')`, `line.answerEvent(event, 'going')`; the secret is found for you |
+| your own retry queue | `line.queue(chat, content)`: on disk, within the limits, also after a restart |
 | `{ react }`, `{ edit }`, `{ delete }`, `{ pin }` | `line.react`, `edit`, `delete`, `pin` |
 | `messages.upsert` with a reaction, an edit or a deletion inside | `line.on('reaction' …)`, `'messageEdited'`, `'messageDeleted'`; they are not `message` |
 | `group-participants.update` | `line.on('groupMembers', …)` |
@@ -62,9 +64,11 @@ skip it.
 
 ## What you would miss
 
-- **Breadth.** Baileys 7.3.0 also has buttons and lists, group status, sticker
-  packs, sharing group history, voting in polls and member labels. wacable does
-  not. The engine is based on 7.0.1 plus what the changelog lists.
+- **Breadth.** Buttons and lists, posting group statuses, sticker packs, sharing
+  group history and member labels have no method on `Line`. The code is in the
+  engine, so `line.socket.sendMessage()` takes them, but wacable does not test
+  them.
+- **Its newest fixes, until the engine catches up.** It is at 7.3.0.
 - **Communities, newsletters and profiles have no API of their own.** They are
   reachable on `line.socket`, without a stability promise.
 - **History.** wacable does not ask for the full chat history.

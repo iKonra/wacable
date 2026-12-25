@@ -92,10 +92,11 @@ only the connection to WhatsApp is fake.
 | **Messages sent while it was down** | They reach your bot when it reconnects, once each and marked `offline`; the ones older than 24 h (configurable) are only counted. |
 | **Silent sockets** | A connection that stays open but stops acknowledging messages is detected and replaced. |
 | **Sending limits** | With `SendGuard`: replies only, a pause between messages, daily caps, no broadcasts. It lowers the risk of reports and bans; it does not remove it. |
+| **Messages that have to wait** | `line.queue()` saves the message and sends it when the line is connected and the limits allow it, also after a restart. |
 | **Many numbers** | One process, one `LineManager`, a session folder and an optional proxy per line. |
 | **Seeing what happens** | `TraceBus` measures how long messages take to be accepted, delivered and read, with a Prometheus exporter. |
 | **Conversations as code** | `await line.chat(n).ask('Your name?')`, `sent.waitForAck('read')`, with timeouts. |
-| **Polls and events** | `line.sendPoll()`, and each vote arrives read, with the count, also after a restart. |
+| **Polls and events** | `line.sendPoll()`, and each vote arrives read, with the count, also after a restart. The bot can vote too. |
 | **Scheduled messages** | `line.schedule(chat, text, date)`: WhatsApp posts it even if your process is off. |
 | **Statuses, groups, usernames** | Post and answer statuses, run groups and welcome who joins, write to `@name`. Like polls, events and scheduled messages: tested engine to engine, not yet with real phones. |
 | **Voice calls** | Place and answer 1:1 calls with raw audio in and out. Experimental: it has worked with real phones, in a handful of calls. |
@@ -115,7 +116,7 @@ session written by Baileys 7.3.0 is part of the test suite.
 | | Pick it when |
 |---|---|
 | **wacable** | You want reconnects, persistence, sending limits and tests already solved, and you mostly answer messages. |
-| **[Baileys](https://github.com/WhiskeySockets/Baileys)** | You want the lowest level, the widest coverage of WhatsApp features, or the largest community. wacable's protocol engine started as a copy of Baileys 7.0.1. |
+| **[Baileys](https://github.com/WhiskeySockets/Baileys)** | You want the lowest level, the widest coverage of WhatsApp features, or the largest community. wacable's protocol engine is derived from Baileys 7.3.0. |
 | **[whatsapp-web.js](https://github.com/pedroslopez/whatsapp-web.js)** | You prefer driving the real WhatsApp Web in a browser. |
 | **WhatsApp Cloud API** | You need Meta's support, message templates, or you cannot risk the number. It is the official one. |
 
@@ -124,11 +125,11 @@ minor versions. What you install with each one:
 
 | `npm install` | Packages | Disk |
 |---|---|---|
-| `@ikonra/wacable` | 15 | 12 MB |
+| `@ikonra/wacable` 0.7.0 | 15 | 15 MB |
 | `@whiskeysockets/baileys` 7.3.0 | 51 | 35 MB |
 | `whatsapp-web.js` 1.34.8 | 194 | 87 MB, plus Chrome |
 
-<sub>Measured on 22 December 2026, Linux, Node 22, without optional packages.</sub>
+<sub>Measured on 22 December 2026 (wacable, on the 25th), Linux, Node 22, without optional packages.</sub>
 
 ## Can you trust it with your session?
 
@@ -159,7 +160,7 @@ and the packed package used from a clean project).
 ## Credits and license
 
 [MIT](https://github.com/iKonra/wacable/blob/main/LICENSE). The protocol engine
-started from [Baileys](https://github.com/WhiskeySockets/Baileys) 7.0.1 (MIT)
+is derived from [Baileys](https://github.com/WhiskeySockets/Baileys) 7.3.0 (MIT)
 and is being rewritten module by module; the Signal 1:1 sessions are wacable's
 own. Calls are ported from [meowcaller](https://github.com/purpshell/meowcaller)
 (MIT). Ideas for the keepalive and close handling come from

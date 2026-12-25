@@ -88,10 +88,11 @@ lo único falso es la conexión con WhatsApp.
 | **Mensajes durante un corte** | Le llegan a tu bot al reconectar, una sola vez y marcados `offline`; los de más de 24 h (configurable) solo se cuentan. |
 | **Conexiones mudas** | Detecta y reemplaza una conexión que sigue abierta pero dejó de confirmar mensajes. |
 | **Límites de envío** | Con `SendGuard`: solo respuestas, pausa entre mensajes, topes diarios, sin difusiones. Baja el riesgo de denuncias y bloqueos; no lo elimina. |
+| **Mensajes que tienen que esperar** | `line.queue()` guarda el mensaje y lo envía cuando la línea está conectada y los límites lo permiten, también después de un reinicio. |
 | **Varios números** | Un proceso, un `LineManager`, una carpeta de sesión y un proxy opcional por línea. |
 | **Ver qué pasa** | `TraceBus` mide cuánto tardan los mensajes en ser aceptados, entregados y leídos, con salida para Prometheus. |
 | **Conversaciones como código** | `await line.chat(n).ask('¿Tu nombre?')`, `sent.waitForAck('read')`, con tiempos límite. |
-| **Encuestas y eventos** | `line.sendPoll()`, y cada voto llega ya leído, con el recuento, también después de un reinicio. |
+| **Encuestas y eventos** | `line.sendPoll()`, y cada voto llega ya leído, con el recuento, también después de un reinicio. El bot también puede votar. |
 | **Mensajes programados** | `line.schedule(chat, texto, fecha)`: WhatsApp lo publica aunque tu proceso esté apagado. |
 | **Estados, grupos, usernames** | Sube y responde estados, administra grupos y saluda a quien entra, escribe a `@nombre`. Igual que encuestas, eventos y programados: probado de motor a motor, todavía no con teléfonos reales. |
 | **Llamadas de voz** | Hace y atiende llamadas 1:1 con audio crudo de entrada y salida. Experimental: funcionó con teléfonos reales, en un puñado de llamadas. |
@@ -111,7 +112,7 @@ están. Una sesión escrita por Baileys 7.3.0 forma parte de los tests.
 | | Elegilo cuando |
 |---|---|
 | **wacable** | Querés tener resueltos reconexión, persistencia, límites de envío y tests, y sobre todo respondés mensajes. |
-| **[Baileys](https://github.com/WhiskeySockets/Baileys)** | Querés el nivel más bajo, la mayor cobertura de funciones de WhatsApp o la comunidad más grande. El motor de wacable empezó como copia de Baileys 7.0.1. |
+| **[Baileys](https://github.com/WhiskeySockets/Baileys)** | Querés el nivel más bajo, la mayor cobertura de funciones de WhatsApp o la comunidad más grande. El motor de wacable deriva de Baileys 7.3.0. |
 | **[whatsapp-web.js](https://github.com/pedroslopez/whatsapp-web.js)** | Preferís manejar el WhatsApp Web real en un navegador. |
 | **WhatsApp Cloud API** | Necesitás soporte de Meta, plantillas de mensajes, o no podés arriesgar el número. Es la oficial. |
 
@@ -120,11 +121,11 @@ cambiar entre versiones menores. Lo que instala cada una:
 
 | `npm install` | Paquetes | Disco |
 |---|---|---|
-| `@ikonra/wacable` | 15 | 12 MB |
+| `@ikonra/wacable` 0.7.0 | 15 | 15 MB |
 | `@whiskeysockets/baileys` 7.3.0 | 51 | 35 MB |
 | `whatsapp-web.js` 1.34.8 | 194 | 87 MB, más Chrome |
 
-<sub>Medido el 22 de diciembre de 2026, Linux, Node 22, sin paquetes opcionales.</sub>
+<sub>Medido el 22 de diciembre de 2026 (wacable, el 25), Linux, Node 22, sin paquetes opcionales.</sub>
 
 ## ¿Podés confiarle tu sesión?
 

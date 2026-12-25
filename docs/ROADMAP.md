@@ -11,8 +11,8 @@ Strict TypeScript everywhere, ESM + CommonJS builds with declarations
 (`tsup`), tests on `vitest`, CI on Node 20 / 22 / 24.
 
 **F1 — Own engine (0.2.0)**
-- The protocol engine lives in `src/engine` (started from Baileys 7.0.1, MIT;
-  see `NOTICE`).
+- The protocol engine lives in `src/engine` (started from Baileys 7.0.1, brought
+  up to 7.3.0 in 0.7.0, MIT; see `NOTICE`).
 - Its helper dependencies are gone, replaced by wacable modules:
   `WacableError` (errors), `Cache` (TTL/LRU caches), `Mutex` / `TaskQueue`,
   `createLogger`, and `crypto/primitives` (HKDF, MD5, app-state keys,
@@ -80,5 +80,5 @@ Rust → WASM is an option only for hot paths a benchmark proves worth it.
 ## F5 — Release
 
 - Version `0.2.0` on npm — done.
-- Pluggable storage (`AuthStore` for file / SQLite / Redis), a persistent
-  outbound queue honouring `retryInMs`.
+- A persistent outbound queue honouring `retryInMs` (`line.queue()`, 0.7.0) — done.
+- Pluggable storage (`AuthStore` for file / SQLite / Redis).

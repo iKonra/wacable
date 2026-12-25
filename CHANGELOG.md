@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.7.0 — 2026-12-25
+
+There is no 0.6.0.
+
+The protocol engine goes from Baileys 7.0.1 to 7.3.0, which closes four known
+vulnerabilities. **Upgrade if you use 0.5.0 or earlier.** Tested engine to
+engine, against vectors made by Baileys' own core, and up to the QR with the
+real servers; not yet with real phones.
+
+### Security
+
+These affect every version up to 0.5.0. They come from Baileys, which published
+them this month:
+
+- **A contact could get messages re-sent as if they were yours** (high,
+  [GHSA-mchp-4q3r-rw7m](https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-mchp-4q3r-rw7m)).
+  A retry receipt naming a message you had *received* made the line send it.
+  Only what this account sent is sent again now.
+- **A malformed message could end the process** (high,
+  [GHSA-mpch-h3qj-2v56](https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-mpch-h3qj-2v56)).
+- **Whoever sends a file chose the server it was downloaded from**, and its
+  integrity was not checked (moderate,
+  [GHSA-j837-5w38-8ccf](https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-j837-5w38-8ccf)).
+  Only WhatsApp's servers now, and a file that was tampered with is an error.
+- **A link preview could reach your local network** (moderate,
+  [GHSA-cwvh-p3gm-x27q](https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-cwvh-p3gm-x27q)).
+  Only if you had installed the optional `link-preview-js`.
+
+`test/security.test.ts` has them all; it fails on 0.5.0.
+
+### New
+
+- **`line.queue()`**: a message that waits. It is on disk before the call
+  resolves, and goes out when the line is connected and SendGuard allows it,
+  also after a restart. `line.queued`, `line.unqueue()`, and the events
+  `queuedSent` and `queuedFailed`.
+- **`line.vote()` and `line.answerEvent()`**: the bot answers polls and events,
+  other people's or its own.
+- **The rest of the 7.3.0 engine**, through `line.socket` and not tested here:
+  buttons and lists, sticker packs, posting group statuses, sharing group
+  history.
+
+### Fixed
+
+- **A backlog of more than 100 messages** no longer waits 5 seconds between
+  batches when reconnecting.
+- **When a contact moves from a phone number to a LID**, their sessions move
+  even if the line has no list of their devices. Before, without one, none did.
+- A contact WhatsApp gives no LID for is reached by phone number instead of
+  failing with "No sessions".
+- Statuses that come encrypted with a session of their own can be read, and do
+  not disturb the chat with that person.
+- An upload to a server that stops answering tries the next one instead of
+  hanging.
+
+### Changed
+
+- A status somebody posts to a group no longer arrives as `message`; it is in
+  the raw `messages` event.
+- One-time keys are refilled 812 at a time, as WhatsApp Web does, instead of 5:
+  expect that many more small files in the session folder now and then.
+- `line.socket.resolveUsername(name, { key })` takes an object, and returns
+  `{ lid, username }`. `line.findUser()` is the same as before.
+- Custom transports: `getMessage(key, { own })` is asked for `own` messages only
+  when answering a retry.
+- The package is 1.4 MB to download, from 1.1: WhatsApp's schema grew.
+
 ## 0.5.0 — 2026-12-22
 
 Includes everything under 0.4.0, which was not published to npm on its own.

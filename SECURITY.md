@@ -4,8 +4,11 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.4.x   | yes       |
-| < 0.4   | no        |
+| 0.7.x   | yes       |
+| < 0.7   | no        |
+
+0.5.0 and earlier have known vulnerabilities, listed in the
+[changelog](CHANGELOG.md): upgrade.
 
 Fixes land on the latest minor release. Upgrade before you report something
 you found on an older version.

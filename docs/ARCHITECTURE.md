@@ -48,7 +48,7 @@
 
 | Path | Contents |
 |---|---|
-| `src/line` | `Line`, `LineManager` |
+| `src/line` | `Line`, `LineManager`, middleware, statuses, polls and events, the outbox |
 | `src/core` | close classification, backoff, keepalive, ack watch, offline drain, version, TTL cache |
 | `src/auth` | crash-safe file auth state, `BufferJSON` |
 | `src/send` | `SendGuard`, `NaturalnessChecker` |
@@ -68,6 +68,9 @@
 | `<authRoot>/<lineId>/creds.json(.bak)` | `useFileAuthState` | identity keys |
 | `<authRoot>/<lineId>/<type>-<id>.json` | `useFileAuthState` | Signal keys |
 | `<authRoot>/<lineId>/wacable.json` | `Line` | `linkedAt`, phone |
+| `<authRoot>/<lineId>/send-guard.json` | `SendGuard` | daily caps, unanswered counters, restriction |
+| `<authRoot>/<lineId>/interactions.json` | `Line` | polls, events, scheduled messages and their secrets |
+| `<authRoot>/<lineId>/outbox/<time>-<id>.json` | `Line` | messages waiting in `queue()`, one file each |
 | `<authRoot>/.wa-version.json` | `VersionStore` | WhatsApp Web version |
 | `<journal dir>/journal-<instance>.ndjson` | `InboundJournal` | pending incoming messages, one file per process |
 | `<log dir>/YYYY-MM-DD.ndjson` | `ConnectionLog` | connection events |
