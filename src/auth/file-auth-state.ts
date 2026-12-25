@@ -177,10 +177,18 @@ export async function useFileAuthState(folder: string, { createCreds, reviveKey 
     if (res.status === 'corrupt') logger.warn({ folder, file: path.basename(file), err: errorMessage(res.error) }, 'unreadable session key ignored');
     return null;
   };
-  const writeKey = (name: string, value: unknown) => {
-    const file = fileOf(name);
-    return withLock(file, () => writeAtomic(file, BufferJSON.stringify(value)));
+  // Deleting the folder waits for the writes in progress, or one of them could
+  // put a file in it halfway and leave it there.
+  let deleted = false;
+  const writes = new Set<Promise<void>>();
+  const write = async (file: string, value: unknown, opts?: { durable: boolean }): Promise<void> => {
+    if (deleted) throw Object.assign(new Error('ENOENT: the session was deleted'), { code: 'ENOENT' });
+    const text = BufferJSON.stringify(value);
+    const done = withLock(file, () => writeAtomic(file, text, opts));
+    writes.add(done);
+    try { await done; } finally { writes.delete(done); }
   };
+  const writeKey = (name: string, value: unknown) => write(fileOf(name), value);
   const removeKey = (name: string) => {
     const file = fileOf(name);
     return withLock(file, () => fsp.unlink(file).catch(() => {}));
@@ -222,12 +230,16 @@ export async function useFileAuthState(folder: string, { createCreds, reviveKey 
   // creds.json to disk (fsync), then the backup. If the folder was deleted
   // (confirmed logout) this fails with ENOENT and does NOT recreate it.
   const saveCreds = async () => {
-    const json = BufferJSON.stringify(state.creds);
-    await withLock(credsPath, () => writeAtomic(credsPath, json, { durable: true }));
-    await withLock(backupPath, () => writeAtomic(backupPath, json));
+    const { creds } = state;
+    await write(credsPath, creds, { durable: true });
+    await write(backupPath, creds);
   };
 
-  const clear = () => fsp.rm(folder, { recursive: true, force: true });
+  const clear = async () => {
+    deleted = true;
+    await Promise.allSettled([...writes]);
+    await fsp.rm(folder, { recursive: true, force: true });
+  };
 
   return { state, saveCreds, credsSource, clear };
 }
@@ -236,10 +248,15 @@ export async function useFileAuthState(folder: string, { createCreds, reviveKey 
 export function hasSession(folder: string): boolean {
   for (const name of [CREDS_FILE, BACKUP_FILE]) {
     try {
-      if (looksLikeCreds(BufferJSON.parse(fs.readFileSync(path.join(folder, name), 'utf8')))) return true;
+      if (isSession(fs.readFileSync(path.join(folder, name), 'utf8'))) return true;
     } catch { /* try the next one */ }
   }
   return false;
+}
+
+/** Is this text a usable `creds.json`? */
+export function isSession(text: string | null | undefined): boolean {
+  try { return !!text && looksLikeCreds(BufferJSON.parse(text)); } catch { return false; }
 }
 
 export const _internals = { readJson, writeAtomic, looksLikeCreds, fixFileName };

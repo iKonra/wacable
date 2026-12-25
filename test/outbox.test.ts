@@ -4,7 +4,9 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { LineManager, SendGuard, type LineManagerOptions } from '../src/index';
+import { folderStorage } from '../src/auth/line-storage';
 import { Outbox } from '../src/line/outbox';
+import { noopLogger } from '../src/util/logger';
 import { createFakeWhatsApp, type FakeWhatsApp } from '../src/testing/index';
 import { fakeTransport, tmpDir } from './helpers';
 
@@ -159,7 +161,7 @@ test('an unexplained failure is tried again, and given up after three on the sam
   let session = 1, calls = 0;
   const failed: string[] = [], logger = { warn() {} };
   const box = new Outbox({
-    dir: path.join(tmpDir(), 'outbox'), logger, retryMs: 5, session: () => session,
+    storage: folderStorage(tmpDir(), noopLogger), logger, retryMs: 5, session: () => session,
     send: async () => { if (++calls === 2) session = 2; throw new Error('timed out'); }, // it reconnects after the second
     onSent: () => {}, onFailed: (_i, e) => failed.push(e.message)
   });

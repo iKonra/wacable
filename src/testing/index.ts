@@ -29,6 +29,7 @@ import { STATUS_JID } from '../line/statuses';
 import { matches, textOf, waitFor, TimeoutError, type MessageMatcher, type WaitOptions } from '../line/automation';
 
 export { textOf, TimeoutError };
+export { checkSessionStore } from './session-store';
 export type { MessageMatcher, WaitOptions, WaMessage };
 
 const USER_SUFFIX = '@s.whatsapp.net';
@@ -424,6 +425,7 @@ export class FakeWhatsApp {
     const open = () => {
       if (status !== 'connecting') return;
       status = 'open';
+      conn.emit('creds'); // linked: the session is saved, and startAll() finds it next time
       conn.emit('open', { me: { id: `${this.me}:1${USER_SUFFIX}`, name: 'bot' } });
       this.events.emit('conn');
     };

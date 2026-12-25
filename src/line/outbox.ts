@@ -1,6 +1,6 @@
 /**
- * Messages waiting to be sent, one file each in `<authDir>/outbox/`, so that
- * nothing `line.queue()` accepted is lost in a restart or a disconnection.
+ * Messages waiting to be sent, one file each in the session's `outbox/`, so
+ * that nothing `line.queue()` accepted is lost in a restart or a disconnection.
  *
  * - Each file is on disk (fsync) before `queue()` resolves, and goes away once
  *   the message is sent, cancelled or given up. Only its data stays in memory:
@@ -11,9 +11,7 @@
  * - In order within a chat; a chat that must wait does not hold up the others.
  */
 import { randomBytes } from 'node:crypto';
-import fs, { promises as fsp } from 'node:fs';
-import path from 'node:path';
-import { _internals } from '../auth/file-auth-state';
+import type { LineStorage } from '../auth/line-storage';
 import { SendBlockedError } from '../send/send-guard';
 import { NaturalnessError } from '../send/naturalness';
 import { errorCode, errorMessage, type Logger } from '../util/logger';
@@ -24,7 +22,7 @@ const MAX_QUEUED = 1000;
 /** Unexplained failures in a row on the same connection before giving up. */
 const MAX_TRIES = 3;
 const MAX_TIMER_MS = 2 ** 31 - 1;
-const FILE = /^(\d+)-([0-9A-Za-z]+)\.json$/;
+const FILE = /^outbox\/(\d+)-([0-9A-Za-z]+)\.json$/;
 
 export interface QueuedMessage {
   /** the id the message will have: receipts and acks carry it */
@@ -37,11 +35,11 @@ export interface QueuedMessage {
   expiresAt: number;
 }
 
-interface Item extends QueuedMessage { file: string; tries: number; session: number }
+interface Item extends QueuedMessage { name: string; tries: number; session: number }
 export interface OutboxBody { content: Record<string, any>; options: Record<string, any> }
 
 export interface OutboxOptions {
-  dir: string;
+  storage: LineStorage;
   codec?: ProtoCodec | null | undefined;
   logger: Pick<Logger, 'warn'>;
   /** which connection is open now; 0 when none is */
@@ -93,28 +91,22 @@ export class Outbox {
   /** files being written, so that deleting the session waits for them */
   private _writes = new Set<Promise<unknown>>();
 
-  constructor(private readonly o: OutboxOptions) {
-    let names: string[] = [];
-    try {
-      names = fs.readdirSync(o.dir);
-    } catch (err) {
-      if (errorCode(err) !== 'ENOENT') o.logger.warn({ dir: o.dir, err: errorMessage(err) }, 'queued messages unreadable, starting without them');
-    }
-    for (const name of names.sort()) {
-      const file = path.join(o.dir, name), m = FILE.exec(name);
-      if (!m) {
-        // a write cut short: `queue()` never said it was accepted
-        if (name.endsWith('.tmp')) fs.rmSync(file, { force: true });
-        continue;
-      }
+  constructor(private readonly o: OutboxOptions) {}
+
+  /** What was waiting when the process ended: names and texts, as they are stored. */
+  restore(names: string[], texts: Array<string | null>): void {
+    names.forEach((name, i) => {
+      const m = FILE.exec(name), text = texts[i];
+      if (!m || text == null) return;
       try {
-        const { chat, expiresAt } = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const { chat, expiresAt } = JSON.parse(text);
         if (typeof chat !== 'string') throw new Error('it has no chat');
-        this._items.push({ id: m[2]!, chat, queuedAt: Number(m[1]), expiresAt: expiresAt ?? Infinity, file, tries: 0, session: 0 });
+        this._items.push({ id: m[2]!, chat, queuedAt: Number(m[1]), expiresAt: expiresAt ?? Infinity, name, tries: 0, session: 0 });
       } catch (err) {
-        o.logger.warn({ file, err: errorMessage(err) }, 'queued message unreadable, skipped');
+        this.o.logger.warn({ name, err: errorMessage(err) }, 'queued message unreadable, skipped');
       }
-    }
+    });
+    this._items.sort((a, b) => a.queuedAt - b.queuedAt);
     this._lastAt = this._items.at(-1)?.queuedAt ?? 0;
   }
 
@@ -126,20 +118,17 @@ export class Outbox {
     // file names sort in the order the messages were queued
     const queuedAt = this._lastAt = Math.max(Date.now(), this._lastAt + 1);
     const id = newMessageId();
-    const item: Item = { id, chat, queuedAt, expiresAt: queuedAt + ttlMs, file: path.join(this.o.dir, `${String(queuedAt).padStart(14, '0')}-${id}.json`), tries: 0, session: 0 };
+    const item: Item = { id, chat, queuedAt, expiresAt: queuedAt + ttlMs, name: `${OUTBOX_DIR}/${String(queuedAt).padStart(14, '0')}-${id}.json`, tries: 0, session: 0 };
     const body = JSON.stringify({
       v: 1, chat, expiresAt: Number.isFinite(item.expiresAt) ? item.expiresAt : null,
       content: pack(content, 'content'),
       options: pack({ ...options, sendOptions: rest }, 'options'),
       ...(quoted ? { quoted: this._packMessage(quoted) } : {})
     });
-    const write = (async () => {
-      await fsp.mkdir(this.o.dir).catch((err) => {
-        if (errorCode(err) === 'ENOENT') throw failure('LINE_OFFLINE', 'The line has no session yet: link it before queueing messages');
-        if (errorCode(err) !== 'EEXIST') throw err;
-      });
-      await _internals.writeAtomic(item.file, body, { durable: true });
-    })();
+    const write = this.o.storage.write(item.name, body, { durable: true }).catch((err) => {
+      if (errorCode(err) === 'ENOENT') throw failure('LINE_OFFLINE', 'The line has no session yet: link it before queueing messages');
+      throw err;
+    });
     this._writes.add(write);
     try { await write; } finally { this._writes.delete(write); }
     // two messages queued at once may finish writing in any order
@@ -179,9 +168,7 @@ export class Outbox {
   private async _remove(item: Item): Promise<void> {
     this._items = this._items.filter((i) => i !== item);
     if (!this._items.some((i) => i.chat === item.chat)) this._waits.delete(item.chat);
-    await fsp.unlink(item.file).catch((err) => {
-      if (errorCode(err) !== 'ENOENT') this.o.logger.warn({ file: item.file, err: errorMessage(err) }, 'could not delete a queued message');
-    });
+    await this.o.storage.remove(item.name).catch((err) => this.o.logger.warn({ name: item.name, err: errorMessage(err) }, 'could not delete a queued message'));
   }
 
   private async _run(): Promise<void> {
@@ -221,7 +208,7 @@ export class Outbox {
     const session = this.o.session();
     let message: WaMessage | undefined;
     try {
-      const data = JSON.parse(await fsp.readFile(item.file, 'utf8'), unpack);
+      const data = JSON.parse(await this.o.storage.read(item.name), unpack);
       const sendOptions = { ...data.options?.sendOptions, messageId: item.id, ...(data.quoted ? { quoted: this._unpackMessage(data.quoted) } : {}) };
       message = await this.o.send(this._public(item), { content: data.content, options: { ...data.options, sendOptions } });
     } catch (err) {

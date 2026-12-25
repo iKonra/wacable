@@ -7,6 +7,7 @@ import path from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { account, logger, stubSocket, type Account } from './engine-harness';
 import { tmpDir } from './helpers';
+import { folderStorage } from '../src/auth/line-storage';
 import { Outbox } from '../src/line/outbox';
 import vectors from './fixtures/sealed-baileys-7.3.0.json';
 
@@ -217,7 +218,7 @@ test('a queued message goes out with the id it was given, and quotes what it was
   const quoted = { key: { remoteJid: ana.pn, id: 'Q1', fromMe: false }, message: { conversation: 'how much?' } };
   let went: any;
   const box = new Outbox({
-    dir: path.join(tmpDir(), 'outbox'), codec: createNativeTransport().protoCodec, logger, session: () => 1,
+    storage: folderStorage(tmpDir(), logger), codec: createNativeTransport().protoCodec, logger, session: () => 1,
     send: (q, { content, options }) => sock.sendMessage(q.chat, content as any, options.sendOptions) as any,
     onSent: (q, message) => { went = { q, message }; }, onFailed: (_q, err) => { throw err; }
   });

@@ -1,14 +1,14 @@
 /**
- * Keeps a small state in a JSON file. Writes are atomic, grouped (at most one
- * every `delayMs`) and serialized. A missing folder is never created: after a
- * logout deletes the session, nothing comes back.
+ * Keeps a small state of a line as JSON, next to its session. Writes are
+ * grouped (at most one every `delayMs`) and serialized. After a logout deletes
+ * the session, nothing comes back.
  */
-import fs from 'node:fs';
-import { _internals } from '../auth/file-auth-state';
+import type { LineStorage } from '../auth/line-storage';
 import { errorCode, errorMessage, type Logger } from './logger';
 
 export interface JsonFileOptions {
-  file: string;
+  storage: LineStorage;
+  name: string;
   /** what to save, asked when it is about to be written */
   snapshot: () => unknown;
   delayMs: number;
@@ -22,12 +22,13 @@ export class JsonFile {
 
   constructor(private readonly opts: JsonFileOptions) {}
 
-  /** Hands the saved state to `use`. False if there is none, or it is damaged: a bad file never stops the line. */
-  load(use: (data: any) => boolean | void): boolean {
+  /** Hands the saved text to `use`, parsed. False if there is none, or it is damaged: a bad file never stops the line. */
+  restore(text: string | null | undefined, use: (data: any) => boolean | void): boolean {
+    if (text == null) return false;
     try {
-      return use(JSON.parse(fs.readFileSync(this.opts.file, 'utf8'))) !== false;
+      return use(JSON.parse(text)) !== false;
     } catch (err) {
-      if (errorCode(err) !== 'ENOENT') this.opts.logger?.warn({ file: this.opts.file, err: errorMessage(err) }, 'saved state unreadable, starting without it');
+      this.opts.logger?.warn({ name: this.opts.name, err: errorMessage(err) }, 'saved state unreadable, starting without it');
       return false;
     }
   }
@@ -47,10 +48,10 @@ export class JsonFile {
       if (!this._dirty) return;
       this._dirty = false;
       try {
-        await _internals.writeAtomic(this.opts.file, JSON.stringify(this.opts.snapshot()));
+        await this.opts.storage.write(this.opts.name, JSON.stringify(this.opts.snapshot()));
       } catch (err) {
         this._dirty = true; // the next change (or stop) tries again
-        if (errorCode(err) !== 'ENOENT') this.opts.logger?.warn({ file: this.opts.file, err: errorMessage(err) }, 'could not save state');
+        if (errorCode(err) !== 'ENOENT') this.opts.logger?.warn({ name: this.opts.name, err: errorMessage(err) }, 'could not save state');
       }
     });
     return this._chain;

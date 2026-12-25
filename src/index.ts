@@ -22,6 +22,7 @@ export { Chat, SentMessage, AckTracker, TimeoutError, AckError, textOf, type Ack
 
 // building blocks
 export * from './auth/file-auth-state';
+export { importSession, sqliteStore, type MaybePromise, type SessionStore, type SqliteDatabase } from './auth/session-store';
 export { BufferJSON } from './auth/buffer-json';
 export * from './core/ttl-cache';
 export * from './store/message-store';

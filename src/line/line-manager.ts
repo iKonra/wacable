@@ -17,7 +17,8 @@ import path from 'node:path';
 import { Line, defaultTransport, reportHandlerFailure, type LineEvents, type LineInfo, type LineOptions } from './line';
 import { MiddlewareChain, type Middleware } from './middleware';
 import type { MessageMatcher } from './automation';
-import { hasSession } from '../auth/file-auth-state';
+import { hasSession, isSession } from '../auth/file-auth-state';
+import type { SessionStore } from '../auth/session-store';
 import { VersionStore } from '../core/version';
 import type { ConnectionLog } from '../telemetry/conn-log';
 import type { InboundJournal } from '../journal/inbound-journal';
@@ -33,14 +34,16 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** Line events, with the line prepended. */
 export type LineManagerEvents = { [K in keyof LineEvents]: [line: Line, ...args: LineEvents[K]] };
 
-export type LineOverrides = Partial<Omit<LineOptions, 'id' | 'transport' | 'authDir'>>;
+export type LineOverrides = Partial<Omit<LineOptions, 'id' | 'transport' | 'authDir' | 'store'>>;
 
 export interface LineManagerOptions {
   /** defaults to wacable's own engine */
   transport?: Transport;
-  /** folder holding one session folder per line */
-  authRoot: string;
-  /** defaults to a VersionStore persisted in authRoot */
+  /** folder holding one session folder per line. Required without a `store` */
+  authRoot?: string | null;
+  /** keeps the sessions somewhere else than in folders, with everything the lines save: `sqliteStore('bots.db')`, or your own */
+  store?: SessionStore | null;
+  /** defaults to a VersionStore, persisted in authRoot */
   versionStore?: VersionStore | null;
   connLog?: ConnectionLog | null;
   journal?: InboundJournal | null;
@@ -55,7 +58,8 @@ export interface LineManagerOptions {
 
 export class LineManager extends EventEmitter<LineManagerEvents> {
   transport: Transport;
-  authRoot: string;
+  authRoot: string | null;
+  store: SessionStore | null;
   versionStore: VersionStore | null;
   connLog: ConnectionLog | null;
   journal: InboundJournal | null;
@@ -67,14 +71,15 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
   lines = new Map<string, Line>();
   private _chain: MiddlewareChain | null = null;
 
-  constructor({ transport, authRoot, versionStore, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null, logger, lineDefaults = {} }: LineManagerOptions) {
+  constructor({ transport, authRoot = null, store = null, versionStore, connLog = null, journal = null, sendGuard = null, naturalness = null, trace = null, logger, lineDefaults = {} }: LineManagerOptions) {
     super({ captureRejections: true });
-    if (!authRoot) throw new TypeError('LineManager: authRoot is required');
+    if (!authRoot && !store) throw new TypeError('LineManager: authRoot or store is required');
     this.transport = transport ?? defaultTransport();
-    this.authRoot = authRoot;
+    this.authRoot = store ? null : authRoot;
+    this.store = store;
     this.versionStore = versionStore !== undefined ? versionStore
       : this.transport.simulated ? null
-      : new VersionStore({ file: path.join(authRoot, '.wa-version.json'), bundled: this.transport.bundledVersion });
+      : new VersionStore({ file: this.authRoot && path.join(this.authRoot, '.wa-version.json'), bundled: this.transport.bundledVersion });
     this.connLog = connLog;
     this.journal = journal;
     if (journal && !journal.onAdopt) {
@@ -118,11 +123,22 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
     return this;
   }
 
-  /** Line ids with a saved session in authRoot. */
+  /** The lines with a saved session, wherever it is. */
+  async sessions(): Promise<string[]> {
+    const { store } = this;
+    if (!store) return this.savedSessions();
+    const ids = await store.lines();
+    const saved = await Promise.all(ids.map(async (id) => (await store.get(id, ['creds.json']))[0]));
+    return ids.filter((_, i) => isSession(saved[i])).sort();
+  }
+
+  /** Line ids with a saved session in authRoot. With a `store`, use `sessions()`. */
   savedSessions(): string[] {
+    const root = this.authRoot;
+    if (!root) throw new TypeError('savedSessions() looks in authRoot: with a store, use `await manager.sessions()`');
     try {
-      return fs.readdirSync(this.authRoot, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && hasSession(path.join(this.authRoot, d.name)))
+      return fs.readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && hasSession(path.join(root, d.name)))
         .map((d) => d.name);
     } catch {
       return [];
@@ -135,7 +151,7 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
     if (existing) return existing;
     const line = new Line({
       transport: this.transport,
-      authDir: path.join(this.authRoot, String(id)),
+      ...(this.store ? { store: this.store } : { authDir: path.join(this.authRoot!, String(id)) }),
       versionStore: this.versionStore,
       connLog: this.connLog,
       journal: this.journal,
@@ -183,7 +199,7 @@ export class LineManager extends EventEmitter<LineManagerEvents> {
   async startAll({ gapMs = 2500, optionsFor = () => ({}) }: { gapMs?: number; optionsFor?: (id: string) => LineOverrides } = {}): Promise<void> {
     if (this.journal && !this.journal.started) this.journal.start();
     if (this.connLog && !this.connLog.enabled) this.connLog.start();
-    for (const id of this.savedSessions()) this.add(id, optionsFor(id));
+    for (const id of await this.sessions()) this.add(id, optionsFor(id));
     let first = true;
     for (const line of this.lines.values()) {
       if (!first) await sleep(gapMs + Math.floor(Math.random() * gapMs));

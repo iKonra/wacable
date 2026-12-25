@@ -25,8 +25,6 @@
  *   'incomingCall' (VoiceCall)                     an incoming 1:1 voice call you can answer()
  */
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs';
-import path from 'node:path';
 
 import { CloseReason, classifyClose, describeClose, logoutCause, logoutVerdict, tempBanHoldMs, isProxyFailure, type CloseInfo, type LogoutCause, type LogoutVerdict } from '../core/close';
 import { reconnectDelay, ConflictTracker, StableTimer } from '../core/backoff';
@@ -35,7 +33,9 @@ import { startAckWatch, allowDeafReconnect, type AckWatch } from '../core/ack-wa
 import { startOfflineDrain, type OfflineDrain } from '../core/offline-drain';
 import { TtlCache } from '../core/ttl-cache';
 import type { VersionStore } from '../core/version';
-import { useFileAuthState, type FileAuthState } from '../auth/file-auth-state';
+import type { FileAuthState } from '../auth/file-auth-state';
+import { folderStorage, storeStorage, type LineStorage } from '../auth/line-storage';
+import { andThen, type MaybePromise, type SessionStore } from '../auth/session-store';
 import { identityForPhone } from '../identity/fingerprint';
 import { createProxyAgent, proxyLabel } from '../net/proxy-agent';
 import { MessageStore } from '../store/message-store';
@@ -83,8 +83,10 @@ export interface LineOptions {
   id: string;
   /** defaults to wacable's own engine */
   transport?: Transport;
-  /** session folder */
-  authDir: string;
+  /** session folder. Required without a `store` */
+  authDir?: string | null;
+  /** keeps the session somewhere else than a folder, with everything the line saves (see `sqliteStore`) */
+  store?: SessionStore | null;
   /** phone number, used for a coherent identity */
   phone?: string | null;
   /** socks5:// or http(s):// URL */
@@ -96,7 +98,7 @@ export interface LineOptions {
   sendGuard?: SendGuard | null;
   /**
    * Keep this line's send limits (daily cap, unanswered counters, restriction)
-   * in `<authDir>/send-guard.json` across restarts. Default true.
+   * next to its session (`send-guard.json`) across restarts. Default true.
    */
   persistSendGuard?: boolean;
   naturalness?: NaturalnessChecker | null;
@@ -305,7 +307,7 @@ const idOf = (msg: string | WaMessage | undefined): string => (typeof msg === 's
 export class Line extends EventEmitter<LineEvents> {
   id: string;
   transport: Transport;
-  authDir: string;
+  authDir: string | null;
   phone: string | null;
   proxy: string | null;
   logger: Logger;
@@ -341,7 +343,7 @@ export class Line extends EventEmitter<LineEvents> {
   private _timer: ReturnType<typeof setTimeout> | null = null;
   private _pairing = false;
   private _manualLogout = false;
-  private _meta: { linkedAt?: number; phone?: string | null };
+  private _meta: { linkedAt?: number; phone?: string | null } = {};
   private _keepalive: KeepAlive | null = null;
   private _ack: AckWatch | null = null;
   private _drain: OfflineDrain | null = null;
@@ -352,6 +354,9 @@ export class Line extends EventEmitter<LineEvents> {
   /** polls, events and scheduled messages, saved next to the session */
   private _interactions: Interactions;
   private _interactionsFile: JsonFile;
+  private _metaFile: JsonFile;
+  private _storage: LineStorage;
+  private _restored: boolean | Promise<void> = false;
   private _outbox: Outbox;
   private _usernames = new Map<string, { id: string; at: number }>();
   /** messages already handed over: a drop before our receipt got out makes WhatsApp deliver them again */
@@ -361,16 +366,16 @@ export class Line extends EventEmitter<LineEvents> {
   private _audiences = new Map<string, { to: string[]; at: number }>();
 
   constructor({
-    id, transport, authDir, phone = null, proxy = null, logger = noopLogger,
+    id, transport, authDir = null, store = null, phone = null, proxy = null, logger = noopLogger,
     versionStore = null, connLog = null, journal = null, sendGuard = null, persistSendGuard = true, naturalness = null, trace = null,
     clearAuthOnLogout = true, replayMinAgeMs = 30000, offlineMaxAgeMs = 24 * 60 * 60 * 1000, rejectCalls = false, calls = {}
   }: LineOptions) {
     super({ captureRejections: true });
     if (!id) throw new TypeError('Line: id is required');
-    if (!authDir) throw new TypeError('Line: authDir is required');
+    if (!authDir && !store) throw new TypeError('Line: authDir or store is required');
     this.id = String(id);
     this.transport = assertTransport(transport ?? defaultTransport());
-    this.authDir = authDir;
+    this.authDir = store ? null : authDir;
     this.phone = phone;
     this.proxy = proxy;
     this.logger = logger;
@@ -386,12 +391,12 @@ export class Line extends EventEmitter<LineEvents> {
     this.rejectCalls = rejectCalls;
     this.callOptions = calls;
     this._stable = new StableTimer({ onStable: () => { this.attempts = 0; } });
-    this._meta = this._readMeta();
+    this._storage = store ? storeStorage(store, this.id) : folderStorage(authDir!, logger);
+    this._metaFile = new JsonFile({ storage: this._storage, name: META_FILE, delayMs: 0, snapshot: () => this._meta, logger });
     this._interactions = new Interactions(() => this._interactionsFile.touch());
-    this._interactionsFile = new JsonFile({ file: path.join(authDir, INTERACTIONS_FILE), delayMs: 1000, snapshot: () => this._interactions.snapshot(), logger: this.logger });
-    this._interactionsFile.load((data) => this._interactions.restore(data));
+    this._interactionsFile = new JsonFile({ storage: this._storage, name: INTERACTIONS_FILE, delayMs: 1000, snapshot: () => this._interactions.snapshot(), logger: this.logger });
     this._outbox = new Outbox({
-      dir: path.join(authDir, OUTBOX_DIR), codec: this.transport.protoCodec, logger,
+      storage: this._storage, codec: this.transport.protoCodec, logger,
       session: () => (this.state === 'open' ? this.connectedAt : 0),
       send: ({ chat }, { content, options }) => this._send(chat, content, options),
       onSent: (queued, message) => this._report('queuedSent', { queued, message }),
@@ -401,9 +406,31 @@ export class Line extends EventEmitter<LineEvents> {
       }
     });
     if (sendGuard && persistSendGuard) {
-      this._guardStore = new GuardStore({ file: path.join(authDir, GUARD_FILE), lineId: this.id, guard: sendGuard, logger });
-      this._guardStore.load();
+      this._guardStore = new GuardStore({ storage: this._storage, lineId: this.id, guard: sendGuard, logger });
     }
+    // a store that answers right away (a folder, SQLite) leaves the line complete
+    try {
+      const restoring = this._restore();
+      if (restoring) restoring.catch(() => {}); // `start()` tries again, and tells
+    } catch { /* the same */ }
+  }
+
+  /** Brings back what the line had saved. Done once; if it fails, the next call tries again. */
+  private _restore(): Promise<void> | void {
+    if (this._restored) return this._restored === true ? undefined : this._restored;
+    const { _storage: storage } = this;
+    const done: MaybePromise<void> = andThen(storage.load([META_FILE, INTERACTIONS_FILE, GUARD_FILE]), ([meta, interactions, guard]) =>
+      andThen(storage.list(OUTBOX_DIR), (names) => andThen(storage.load(names), (texts) => {
+        this._metaFile.restore(meta, (data) => { this._meta = { ...data, ...this._meta }; });
+        this._interactionsFile.restore(interactions, (data) => this._interactions.restore(data));
+        this._guardStore?.restore(guard);
+        this._outbox.restore(names, texts);
+        this._restored = true;
+      })));
+    if (!(done instanceof Promise)) return;
+    this._restored = done;
+    void done.catch(() => { this._restored = false; });
+    return done;
   }
 
   /** An async listener rejected: report it instead of taking the process (and every other line) down. */
@@ -423,16 +450,10 @@ export class Line extends EventEmitter<LineEvents> {
     }
   }
 
-  private _readMeta(): { linkedAt?: number; phone?: string | null } {
-    try { return JSON.parse(fs.readFileSync(path.join(this.authDir, META_FILE), 'utf8')) || {}; } catch { return {}; }
-  }
-
   private _writeMeta(patch: { linkedAt?: number; phone?: string | null }): void {
     this._meta = { ...this._meta, ...patch };
-    try {
-      fs.mkdirSync(this.authDir, { recursive: true });
-      fs.writeFileSync(path.join(this.authDir, META_FILE), JSON.stringify(this._meta, null, 2));
-    } catch { /* best effort */ }
+    this._metaFile.touch();
+    void this._metaFile.flush();
   }
 
   get linkedAt(): number { return this._meta.linkedAt || 0; }
@@ -474,7 +495,8 @@ export class Line extends EventEmitter<LineEvents> {
     this._setState('connecting');
     const gen = ++this._gen;
     try {
-      const auth = await useFileAuthState(this.authDir, {
+      await this._restore();
+      const auth = await this._storage.auth({
         createCreds: this.transport.createCreds,
         reviveKey: this.transport.reviveKey,
         logger: this.logger
@@ -658,7 +680,7 @@ export class Line extends EventEmitter<LineEvents> {
         }
         this._setState('logged_out');
         if (this.clearAuthOnLogout && this._auth) {
-          await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard()]);
+          await this._discardState();
           this._interactions.restore({ v: 1 });
           await this._outbox.clear(lineError('LOGGED_OUT', 'The line was unlinked before sending it'));
           await this._auth.clear().catch(() => {});
@@ -921,6 +943,7 @@ export class Line extends EventEmitter<LineEvents> {
     if (!(expiresInMs > 0)) throw new TypeError('queue: expiresInMs must be a positive number');
     const jid = chat.startsWith('@') ? chat : toJid(chat); // a bad number is reported here, not hours later
     if (this.state === 'logged_out' || this.state === 'banned') throw lineError('LINE_OFFLINE', `The line is ${this.state === 'banned' ? 'banned' : 'logged out'}`);
+    await this._restore();
     return this._outbox.add(jid, { content: typeof content === 'string' ? { text: content } : content, options }, expiresInMs);
   }
 
@@ -928,7 +951,10 @@ export class Line extends EventEmitter<LineEvents> {
   get queued(): QueuedMessage[] { return this._outbox.list; }
 
   /** Takes a message out of the queue. False if it is too late. */
-  unqueue(queued: string | Pick<QueuedMessage, 'id'>): Promise<boolean> { return this._outbox.cancel(typeof queued === 'string' ? queued : queued.id); }
+  async unqueue(queued: string | Pick<QueuedMessage, 'id'>): Promise<boolean> {
+    await this._restore();
+    return this._outbox.cancel(typeof queued === 'string' ? queued : queued.id);
+  }
 
   /** Runs `fn` again when SendGuard says how long its block lasts, while `wait` allows it. */
   private async _waitingOut<T>(wait: number | boolean, fn: () => Promise<T>): Promise<T> {
@@ -1549,7 +1575,13 @@ export class Line extends EventEmitter<LineEvents> {
     this._conn = null;
     if (conn) conn.end();
     this._outbox.pause();
-    await Promise.all([this._guardStore?.flush(), this._interactionsFile.flush()]);
+    await Promise.all([this._guardStore?.flush(), this._interactionsFile.flush(), this._metaFile.flush()]);
+    await this._storage.settle();
+  }
+
+  /** Forgets what was about to be saved, before the session is deleted. */
+  private async _discardState(): Promise<void> {
+    await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard(), this._metaFile.discard()]);
   }
 
   /** Unlinks the device and deletes the session. */
@@ -1560,7 +1592,7 @@ export class Line extends EventEmitter<LineEvents> {
     this._gen++;
     this._teardown();
     this._conn = null;
-    await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard()]);
+    await this._discardState();
     this._interactions.restore({ v: 1 });
     await this._outbox.clear(lineError('LOGGED_OUT', 'The line was unlinked before sending it'));
     if (this._auth) await this._auth.clear().catch(() => {});

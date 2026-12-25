@@ -1,4 +1,4 @@
-import { test } from 'vitest';
+import { expect, test } from 'vitest';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -93,4 +93,17 @@ test('concurrent writes of one key are serialized: the last write wins, the file
   await Promise.all(Array.from({ length: 50 }, (_, i) => a.state.keys.set({ session: { s: { i, pad: 'x'.repeat(5000) } } })));
   const raw = fs.readFileSync(path.join(dir, 'session-s.json'), 'utf8');
   assert.equal(BufferJSON.parse(raw).i, 49);
+});
+
+test('deleting a session waits for the writes in progress, and nothing comes back', async () => {
+  for (let i = 0; i < 30; i++) {
+    const folder = path.join(tmpDir(), 's');
+    const auth = await useFileAuthState(folder, { createCreds: () => ({ noiseKey: {}, signedIdentityKey: {}, registrationId: 1 }) });
+    const pending = [auth.saveCreds(), ...Array.from({ length: i }, (_, k) => auth.state.keys.set({ session: { [k]: { a: 1 } } }))].map((p) => Promise.resolve(p).catch((e) => e.code));
+    if (i % 2) await new Promise((r) => setImmediate(r));
+    await auth.clear();
+    expect(new Set(await Promise.all(pending)).size).toBeLessThanOrEqual(2); // done, or ENOENT
+    await expect(auth.saveCreds()).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fs.existsSync(folder)).toBe(false);
+  }
 });
