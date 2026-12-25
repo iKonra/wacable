@@ -17,6 +17,7 @@ with the [README](../README.md).
 - [Sessions on disk](#sessions-on-disk)
 - [Inbound journal](#inbound-journal)
 - [Sending: SendGuard and NaturalnessChecker](#sending-sendguard-and-naturalnesschecker)
+- [Messages that wait: queue()](#messages-that-wait-queue)
 - [Connection health](#connection-health)
 - [Identity and version](#identity-and-version)
 - [Proxies](#proxies)
@@ -213,8 +214,20 @@ line.on('eventAnswer', ({ event, from, response }) => {
   or received, in `interactions.json` inside its session folder.
 - An answer to something older, or sent before the device was linked, cannot be
   read by anybody: it arrives as an `ANSWER_UNREADABLE` warning.
-- The bot cannot vote. Polls with a closing time or hidden voters are not
-  supported yet.
+- Polls with a closing time or hidden voters are not supported yet.
+
+The bot can answer too, other people's polls and events or its own:
+
+```js
+line.on('message', async (msg) => {
+  if (line.poll(msg)) await line.vote(msg, 'Sushi');           // [] takes the vote back
+  if (line.event(msg)) await line.answerEvent(msg, 'going');   // or notGoing, maybe
+});
+```
+
+`vote()` and `answerEvent()` take the message or its id, and fail with
+`NOT_FOUND` if the line never saw it. Their own answer counts in `line.poll()`
+and `line.event()`, without a `pollVote` or `eventAnswer` event.
 
 ## Reacting, editing, deleting, pinning
 
@@ -336,6 +349,7 @@ test('answers with the menu', async () => {
 | `user.read()` | blue ticks, on statuses too |
 | `user.postStatus(content)`, `user.deleteStatus(s)`, `user.sawStatus(s)` | a contact's status, and whether the bot viewed it |
 | `user.vote(poll, …options)`, `user.answerEvent(event, 'going')` | answers a poll or an event of the bot |
+| `(await user.waitForReply()).content.pollVote` | how the bot voted in a poll the user sent (`eventResponse` for an event) |
 | `user.react(msg, '👍')`, `user.edit(msg, text)`, `user.delete(msg)` | what people do with a message |
 | `user.joinGroup(id)`, `user.leaveGroup(id)` | a group made with `createGroup()` |
 | `wa.scheduled`, `wa.postScheduled()` | what the bot scheduled, and its time coming |
@@ -389,6 +403,10 @@ existing session folders load as is.
 is kept as `creds.json.corrupt-<timestamp>`). Binary data is stored as
 `{ type: 'Buffer', data: <base64> }` (`BufferJSON`).
 
+The same folder has what the line itself remembers: `wacable.json`,
+`send-guard.json`, `interactions.json` and `outbox/` (what `queue()` accepted).
+They hold chat ids and, in the last two, message contents.
+
 ## Inbound journal
 
 ```js
@@ -428,12 +446,13 @@ try {
   await line.send('5491100000000', { text: 'Your order is ready' });
 } catch (err) {
   if (err.code === 'NATURALNESS') {/* err.warnings; retry with { force: true } after a human check */}
-  else if (err.retryInMs) {/* queue it: the block lifts by itself */}
+  else if (err.retryInMs) {/* it lifts by itself: { wait: true }, or line.queue() */}
   else {/* permanent for now: NOT_A_REPLY, UNANSWERED, BROADCAST, … */}
 }
 ```
 
-To wait out the blocks that lift by themselves instead of handling them, pass
+To wait out the blocks that lift by themselves instead of handling them, use
+[`queue()`](#messages-that-wait-queue), which also survives a restart, or pass
 `wait`: `line.send(chat, text, { wait: true })`, or a maximum in ms. The other
 blocks still throw at once.
 
@@ -479,6 +498,41 @@ the state somewhere else.
 `LINK_ONLY`, `EMOJI_FLOOD`, `REPEATED_CHARS`, `TOO_LONG`, `REPEATED_TEMPLATE`.
 Uppercase data such as bank aliases or IDs does not count as shouting
 (configure `dataWords`).
+
+## Messages that wait: queue()
+
+`send()` needs the line connected, and `{ wait: true }` is lost if the process
+ends. `queue()` saves the message and takes care of the rest:
+
+```js
+const q = await line.queue('5491100000000', 'Your order is ready'); // it is on disk
+line.queued;             // what has not been sent yet, oldest first
+await line.unqueue(q);   // false if it is too late
+
+line.on('queuedSent', ({ queued, message }) => {});
+line.on('queuedFailed', ({ queued, error }) => console.warn(queued.chat, error.code));
+```
+
+It goes out when the line is connected and SendGuard allows it, one at a time
+and in order within each chat; a chat that has to wait does not hold up the
+others. It works while the line is down, as long as it has been linked.
+
+- **What does not lift by itself is given up**, with `queuedFailed`:
+  `NOT_A_REPLY`, `UNANSWERED`, `BROADCAST`, `TOO_LONG`, `NATURALNESS`; also
+  `EXPIRED` after 24 h (`{ expiresInMs }`), `LOGGED_OUT`, and an error that
+  repeats three times on the same connection. It is not a way around the limits.
+- **Sent once, as far as we can tell.** The id is chosen when you queue it, and
+  it is `queued.id`. If the process dies between WhatsApp accepting the message
+  and the file being deleted, it is sent again with the same id, which is how
+  WhatsApp tells messages apart, so the other side should show it once. We have
+  not forced that case with real phones.
+- `queuedSent` means it left. If the server refuses it you get `rejected`, as
+  with `send()`.
+- The content is saved as it is: a Buffer too, whole, so prefer
+  `{ image: { url: './photo.jpg' } }` for big files, read when it is sent. A
+  stream cannot be saved. Up to 1000 messages per line (`QUEUE_FULL`).
+- To quote a message: `{ sendOptions: { quoted: msg } }`. Statuses cannot be
+  queued.
 
 ## Connection health
 
@@ -722,7 +776,7 @@ WebSocket ──► web.whatsapp.com          TraceBus taps every node in and ou
 |---|---|
 | `src/line`, `src/core`, … | the production layer: everything in this guide |
 | `src/transport` | the `Transport` contract and the native transport; swap it for tests |
-| `src/engine` | the protocol engine, started from Baileys 7.0.1 (MIT) and being rewritten module by module in TypeScript |
+| `src/engine` | the protocol engine, derived from Baileys 7.3.0 (MIT) and being rewritten module by module in TypeScript |
 | `src/signal` | wacable's own Signal protocol implementation, in TypeScript |
 | `src/crypto` | HKDF, MD5, app-state keys and LT-hash on `node:crypto` |
 | `src/trace` | `TraceBus` |

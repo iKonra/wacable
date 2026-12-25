@@ -162,7 +162,7 @@ test('when a contact gets a LID, the sessions of all their devices move to it', 
 const list = async (keys: any) => { const ids: string[] = []; for await (const id of keys.listIds('session')) ids.push(id); return ids; };
 
 test('a session file nobody can read is a new session, not a crash', async () => {
-  // what a folder last used by Baileys 7.3.0 holds: its core writes sessions as bytes
+  // some Baileys builds stored sessions as bytes; 7.3.0 writes the JSON we read (baileys-migration.test.ts)
   const alice = device('5491100000001'), bob = device('5491100000002');
   await alice.repo.injectE2ESession({ jid: bob.jid, session: bob.bundle() });
   alice.keys.data.session!['5491100000002.0'] = Buffer.from([10, 3, 1, 2, 3, 0xff]);

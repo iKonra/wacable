@@ -82,6 +82,8 @@ test('a message delivered twice reaches the application once', async () => {
   await arrive(structuredClone(node));
   expect(texts()).toEqual(['hello']);
   expect(net.sent.some((n) => n.tag === 'receipt' && n.attrs.type === 'retry')).toBe(false);
+  // Baileys keeps one file per message in the session folder; here they stay in memory
+  expect(bot.keys.data['message-secret']).toBeUndefined();
 });
 
 test('one that cannot be read is asked for again, and arrives when it comes', async () => {

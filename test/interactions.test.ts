@@ -252,3 +252,39 @@ test('the examples in the guide', async () => {
   await run('Usernames', { line });
   await ana.waitForReply('Hi!');
 });
+
+test('the bot votes and answers events, somebody else\'s and its own', async () => {
+  const line = await start();
+  const ana = wa.user(ANA, { name: 'Ana' });
+  const { id: group } = await line.createGroup('Team', [ANA]);
+  const poll = await ana.send({ poll: { name: 'Lunch?', values: ['Pizza', 'Sushi'], selectableCount: 1 } }, { group });
+  const party = await ana.send({ event: { name: 'Party', startDate: new Date(Date.now() + 1e6) } }, { group });
+  await line.vote(poll, 'Sushi');
+  expect((await ana.waitForReply()).content.pollVote).toMatchObject({ key: { id: poll.key.id, remoteJid: group }, selectedOptions: ['Sushi'] });
+  expect(line.poll(poll)!.options.map((o) => o.votes)).toEqual([0, 1]);
+  await line.vote(poll.key.id!, []);
+  expect((await ana.waitForReply()).content.pollVote.selectedOptions).toEqual([]);
+  expect(line.poll(poll)!.voters).toBe(0);
+  await line.answerEvent(party, 'maybe');
+  expect((await ana.waitForReply()).content.eventResponse).toMatchObject({ key: { id: party.key.id }, response: 'maybe' });
+  expect(line.event(party)!.maybe).toHaveLength(1);
+  const mine = await line.sendPoll(group, 'When?', ['Mon', 'Tue'], { multiple: true });
+  await line.vote(mine!, ['Mon', 'Tue']);
+  expect(line.poll(mine!)!.options.map((o) => o.votes)).toEqual([1, 1]);
+
+  await expect(line.vote(poll, 'Tacos')).rejects.toThrow(/"Tacos" is not in the poll/);
+  await expect(line.vote(poll, ['Pizza', 'Sushi'])).rejects.toThrow(/takes one option/);
+  await expect(line.vote(party, 'x')).rejects.toThrow(/not a poll/);
+  await expect(line.answerEvent(poll, 'going')).rejects.toThrow(/is a poll/);
+  await expect(line.answerEvent(party, 'yes' as any)).rejects.toThrow(TypeError);
+  await expect(line.vote('nope', 'x')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+});
+
+test('a status somebody posts to a group is not a message to the bot', async () => {
+  await start();
+  const messages = vi.fn();
+  manager.on('message', messages);
+  await wa.user(ANA).send({ groupStatusMessageV2: { message: { extendedTextMessage: { text: 'hi all' } } } }, { group: '1' });
+  await settle();
+  expect(messages).not.toHaveBeenCalled();
+});

@@ -229,3 +229,21 @@ test('a queued message goes out with the id it was given, and quotes what it was
   const { message } = await read(deliverPrivate(stanza, bot, ana), ana);
   expect(message.extendedTextMessage).toMatchObject({ text: '100', contextInfo: { stanzaId: 'Q1', quotedMessage: { conversation: 'how much?' } } });
 });
+
+test('the votes and event answers of one engine are read by another', async () => {
+  const bot = account('5491100000009', '900', 5), ana = account('5491100000001', '100');
+  const { sock, sent } = server(bot, [account('5491100000009', '900'), ana]);
+  const secret = Buffer.alloc(32, 7);
+  // the poll is Ana's: her client opens the vote with what she knows of the bot
+  const asAna = { authState: { creds: ana.creds }, signalRepository: ana.repo };
+  const poll = { remoteJid: ana.pn, id: 'POLL', fromMe: false };
+  await sock.sendMessage(ana.pn, { pollVote: { key: poll, selectedOptions: ['Sushi'], messageSecret: secret } } as any);
+  await sock.sendMessage(ana.pn, { eventResponse: { key: { ...poll, id: 'EVENT' }, response: 'maybe', messageSecret: secret } } as any);
+  const stanzas = sent.filter((n: any) => n.tag === 'message');
+  const [vote, answer] = [await read(deliverPrivate(stanzas[0], bot, ana), ana), await read(deliverPrivate(stanzas[1], bot, ana), ana)];
+  expect(vote.message.pollUpdateMessage.pollCreationMessageKey).toMatchObject({ id: 'POLL' });
+  expect(await openAnswer(asAna, vote, { id: 'POLL', secret, author: null })).toEqual({ options: [createHash('sha256').update('Sushi').digest('hex')] });
+  expect(await openAnswer(asAna, answer, { id: 'EVENT', secret, author: null })).toMatchObject({ response: 'maybe' });
+  // with another secret it cannot be read
+  expect(await openAnswer(asAna, vote, { id: 'POLL', secret: Buffer.alloc(32), author: null })).toBeNull();
+});

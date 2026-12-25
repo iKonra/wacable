@@ -7,7 +7,7 @@
  *   the content is read when its turn comes.
  * - The message id is chosen when it is queued. If the process dies between
  *   WhatsApp accepting a message and the file going away, it is sent again with
- *   the same id, as WhatsApp's own clients do.
+ *   the same id, which is how WhatsApp tells messages apart.
  * - In order within a chat; a chat that must wait does not hold up the others.
  */
 import { randomBytes } from 'node:crypto';
@@ -52,6 +52,9 @@ export interface OutboxOptions {
   /** pause after an unexplained failure, longer each time (default 5 s) */
   retryMs?: number;
 }
+
+/** An id like the ones WhatsApp Web gives its messages. */
+export const newMessageId = (): string => '3EB0' + randomBytes(9).toString('hex').toUpperCase();
 
 const failure = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
@@ -122,7 +125,7 @@ export class Outbox {
     const { quoted, ...rest } = options.sendOptions ?? {};
     // file names sort in the order the messages were queued
     const queuedAt = this._lastAt = Math.max(Date.now(), this._lastAt + 1);
-    const id = '3EB0' + randomBytes(9).toString('hex').toUpperCase();
+    const id = newMessageId();
     const item: Item = { id, chat, queuedAt, expiresAt: queuedAt + ttlMs, file: path.join(this.o.dir, `${String(queuedAt).padStart(14, '0')}-${id}.json`), tries: 0, session: 0 };
     const body = JSON.stringify({
       v: 1, chat, expiresAt: Number.isFinite(item.expiresAt) ? item.expiresAt : null,

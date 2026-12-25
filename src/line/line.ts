@@ -45,8 +45,8 @@ import type { ConnectionLog } from '../telemetry/conn-log';
 import { assertTransport, timestampMs, toJid, type BlocklistUpdate, type CallEvent, type Connection, type CreatedGroup, type GroupInfo, type GroupMembersUpdate, type MessageKey, type MessagesUpsert, type Receipt, type RestrictionUpdate, type StatusStyle, type Transport, type WaMessage } from '../transport/transport';
 import { AckError, AckTracker, Chat, SentMessage, TimeoutError, contentOf, matches, textOf, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { STATUS_JID, STATUS_TTL_MS, StatusStore, toStatus, toStatusDeleted, type StatusDeleted, type StatusUpdate } from './statuses';
-import { Interactions, INTERACTIONS_FILE, type EventAnswer, type EventState, type Person, type PollState, type ScheduledMessage } from './interactions';
-import { Outbox, OUTBOX_DIR, type QueuedMessage } from './outbox';
+import { Interactions, INTERACTIONS_FILE, optionHash, type EventAnswer, type EventState, type Original, type Person, type PollState, type ScheduledMessage } from './interactions';
+import { newMessageId, Outbox, OUTBOX_DIR, type QueuedMessage } from './outbox';
 import { JsonFile } from '../util/json-file';
 import { noopLogger, type Logger } from '../util/logger';
 import type { TraceBus } from '../trace/bus';
@@ -271,7 +271,7 @@ type OptionalMethod = 'updateBlock' | 'fetchBlocklist' | 'rejectCall' | 'downloa
   | 'groups' | 'groupInfo' | 'updateGroupMembers' | 'renameGroup' | 'leaveGroup' | 'joinGroup' | 'unschedule' | 'findUsername';
 
 /** Content that is about another message or the chat, not something said to the bot. */
-const NOT_A_MESSAGE = ['protocolMessage', 'pinInChatMessage', 'keepInChatMessage', 'albumMessage', 'secretEncryptedMessage', 'encReactionMessage', 'messageHistoryBundle', 'messageHistoryNotice'] as const;
+const NOT_A_MESSAGE = ['protocolMessage', 'pinInChatMessage', 'keepInChatMessage', 'albumMessage', 'secretEncryptedMessage', 'encReactionMessage', 'messageHistoryBundle', 'messageHistoryNotice', 'groupStatusMessage', 'groupStatusMessageV2'] as const;
 const PROTOCOL = { revoke: 0, edit: 14, unschedule: 32 };
 /** The server's answer when a chat has too many scheduled messages. */
 const SCHEDULE_LIMIT = '419';
@@ -707,7 +707,7 @@ export class Line extends EventEmitter<LineEvents> {
       this._interactions.remember(msg);
       const chat = msg.key.remoteJid || '';
       if (msg.key.fromMe) {
-        if (c?.pollUpdateMessage || c?.encEventResponseMessage) void this._onAnswer(msg);
+        if ((c?.pollUpdateMessage || c?.encEventResponseMessage) && !this._ownIds.has(msg.key.id || '')) void this._onAnswer(msg);
         // Sent from the phone or another client: counts for the line's caps too.
         if (live && this.sendGuard && !this._ownIds.has(msg.key.id || '')) {
           this.sendGuard.recordSend({ lineId: this.id, chat, kind: kindOf(msg.message), external: true });
@@ -1116,6 +1116,49 @@ export class Line extends EventEmitter<LineEvents> {
     if (remoteJid === STATUS_JID) throw new TypeError(`${method}: not available for statuses`);
     if (!this._conn || this.state !== 'open') throw lineError('LINE_OFFLINE', 'The line is not connected');
     this._noteSent(await this._conn.send(remoteJid, content({ remoteJid, id, fromMe: !!fromMe, ...(participant ? { participant } : {}) })));
+  }
+
+  /**
+   * Votes in a poll, somebody else's or its own. `options` is the whole choice:
+   * it replaces the previous vote, and an empty list takes it back.
+   * @param poll the message with the poll, or its id
+   */
+  async vote(poll: string | WaMessage, options: string | string[]): Promise<void> {
+    const chosen = [...new Set(typeof options === 'string' ? [options] : options)];
+    const o = this._answerable(poll, 'vote');
+    if (!o.options) throw new TypeError('vote: that message is not a poll');
+    const wrong = chosen.find((name) => !o.options!.includes(name));
+    if (wrong !== undefined) throw new TypeError(`vote: "${wrong}" is not in the poll (${o.options.join(', ')})`);
+    if (chosen.length > 1 && !o.multiple) throw new TypeError('vote: the poll takes one option');
+    await this._answer(o, (key, messageSecret) => ({ pollVote: { key, selectedOptions: chosen, messageSecret } }), { hashes: chosen.map(optionHash) });
+  }
+
+  /**
+   * Says whether this account goes to an event.
+   * @param event the message with the event, or its id
+   */
+  async answerEvent(event: string | WaMessage, response: EventAnswer): Promise<void> {
+    if (!['going', 'notGoing', 'maybe'].includes(response)) throw new TypeError("answerEvent: the answer is 'going', 'notGoing' or 'maybe'");
+    const o = this._answerable(event, 'answerEvent');
+    if (o.options) throw new TypeError('answerEvent: that message is a poll');
+    await this._answer(o, (key, messageSecret) => ({ eventResponse: { key, response, messageSecret } }), { response });
+  }
+
+  private _answerable(msg: string | WaMessage, method: string): Original {
+    const o = this._interactions.original(idOf(msg));
+    if (!o) throw lineError('NOT_FOUND', `${method}: this line has not seen that message, or it was too long ago`);
+    return o;
+  }
+
+  /** An answer travels sealed with the secret of the original, in its chat. It is counted once sent. */
+  private async _answer(o: Original, content: (key: MessageKey, secret: Buffer) => Record<string, any>, value: { hashes?: string[]; response?: EventAnswer }): Promise<void> {
+    if (!this._conn || this.state !== 'open') throw lineError('LINE_OFFLINE', 'The line is not connected');
+    const key: MessageKey = { ...o.author, remoteJid: o.chat, id: o.id, fromMe: !o.author };
+    const messageId = newMessageId();
+    this._ownIds.add(messageId); // the engine echoes it: it is not a vote from the phone
+    this._noteSent(await this._conn.send(o.chat, content(key, Buffer.from(o.secret, 'base64')), { messageId }));
+    const me = this._person({ key: { fromMe: true } });
+    this._interactions.answer(o, me, Math.max(Date.now(), (o.answers[me.phone ?? me.id]?.at ?? 0) + 1), value);
   }
 
   // ---- usernames ------------------------------------------------------------
