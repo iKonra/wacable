@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.8.0 — 2026-12-25
+
+What people ask Baileys for and it does not have yet, and the parts where it
+was faster. Tested engine to engine and with Baileys 7.3.0 itself; not with
+real phones.
+
+### New
+
+- **`new LineManager({ store })`**: sessions outside a folder. `sqliteStore()`
+  keeps every line in one file, with its queue, limits and polls. For Redis,
+  Postgres or your own, a store is five functions (`examples/`), and
+  `checkSessionStore()` says whether it is right. `importSession()` moves a
+  folder, or the SQLite file of Baileys, without a new QR.
+- **Accounts with a passkey can be linked**: the events `passkey` and
+  `passkeyCode`, `line.answerPasskey()`, `line.confirmPasskey()`, and
+  `npx @ikonra/wacable` walks you through it. The real servers ask for the
+  passkey as expected; the whole link has not been done with a real account.
+- **Messages last as long as the rest of their chat.** Until now, with
+  disappearing messages on, what the bot sent stayed.
+  `line.setDisappearing(chat, '7d')` changes the time.
+- `npm run bench` compares this engine with Baileys, on your computer.
+
+### Faster
+
+- **Groups got slower with use**: sending skipped every other key and kept the
+  skipped ones, up to 2000, reading them all again for each message. Encrypting
+  and decrypting one went from 36 a second to about 1,600. The code is now ours,
+  in `src/signal`, and reads the groups you already have.
+- **Sending to a group asks WhatsApp who is in it once**, and again when it
+  changes; before, on every message.
+- Signing takes about half the time, and verifying a third less.
+
+### Fixed
+
+- `stop()` waits for the session to be written, and unlinking a line while it was
+  being saved no longer leaves its folder behind.
+
+### Changed
+
+- `manager.sessions()` lists the saved lines wherever they are; `savedSessions()`
+  is for folders only, and throws with a `store`. `line.authDir` and
+  `manager.authRoot` are `null` with one.
+- Your own `cachedGroupMetadata` in `socketOptions` still replaces ours.
+
 ## 0.7.0 — 2026-12-25
 
 There is no 0.6.0.

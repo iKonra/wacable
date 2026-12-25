@@ -19,6 +19,12 @@ export async function phoneCheck({ LineManager, renderQr, textOf }, { options, a
     manager.on('qr', (_l, qr) => say(`\nEscaneá con el teléfono del BOT (WhatsApp > Dispositivos vinculados):\n${renderQr(qr)}`));
     manager.on('warn', (_l, w) => say(`  aviso: ${w.code} ${w.error ?? w.reason ?? ''}`));
     line = manager.add('phone-check');
+    line.on('passkey', async ({ snippet }) => {
+      say(`\nLa cuenta del bot tiene passkey. En una computadora que la pueda usar, abrí https://web.whatsapp.com,\nabrí la consola (F12), pegá esto, usá la passkey y copiá el texto que aparece:\n\n${snippet}\n`);
+      for (;;) try { await line.answerPasskey(await ask('Pegalo acá: ')); break; } catch (err) { say(`   ${err.message}`); }
+      results.push(['OK', 'WhatsApp aceptó la passkey', '']);
+    });
+    line.on('passkeyCode', async ({ code }) => { if (await seen(`¿El teléfono del bot muestra ${code}?`)) await line.confirmPasskey(); });
     await manager.startAll();
     await line.waitForState('open', { timeout: 5 * MIN });
   };
@@ -86,6 +92,19 @@ export async function phoneCheck({ LineManager, renderQr, textOf }, { options, a
     if (group.notAdded.length) throw new Error(`WhatsApp no te agregó (${group.notAdded[0].code}): revisá tu privacidad de grupos`);
     await line.send(group.id, { text: 'Hola a todos', mentionAll: true });
     return seen('¿Estás en el grupo y te llegó el mensaje?');
+  });
+  await step('Grupo: varios mensajes seguidos, y uno tuyo', async () => {
+    if (!group) return 'skip';
+    for (let i = 1; i <= 5; i++) await line.send(group.id, `${i} de 5`, { wait: true });
+    if (!await seen('¿Llegaron los 5 al grupo, y ninguno dice "Esperando el mensaje"?')) return false;
+    await waitFor('message', (m) => m.key.remoteJid === group.id && !!textOf(m), 'Escribí algo en el grupo');
+  });
+  await step('Mensajes temporales', async () => {
+    await waitFor('messages', (up) => up.messages.some((m) => { const p = m.message?.ephemeralMessage?.message?.protocolMessage ?? m.message?.protocolMessage; return p?.type === 3 && p.ephemeralExpiration > 0; }), 'En el chat con el bot, activá los mensajes temporales (24 horas) y NO escribas nada más');
+    await line.send(chat, 'Este desaparece en 24 horas', { wait: true });
+    const ok = await seen('¿Llegó con el relojito, y sin un aviso de que no va a desaparecer?');
+    await line.setDisappearing(chat, 'off', { wait: true });
+    return ok && seen('¿El chat dice que el bot los desactivó?');
   });
   await step('Encuesta en el grupo', async () => {
     if (!group) return 'skip';

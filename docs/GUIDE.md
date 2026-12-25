@@ -4,17 +4,20 @@ Everything `Line` and `LineManager` do, and how to change it. New here? Start
 with the [README](../README.md).
 
 - [Lines and the LineManager](#lines-and-the-linemanager)
+- [Linking an account with a passkey](#linking-an-account-with-a-passkey)
 - [Receiving and answering](#receiving-and-answering)
 - [Middleware](#middleware)
 - [Statuses](#statuses)
 - [Polls and events](#polls-and-events)
 - [Reacting, editing, deleting, pinning](#reacting-editing-deleting-pinning)
+- [Disappearing messages](#disappearing-messages)
 - [Scheduled messages](#scheduled-messages)
 - [Usernames](#usernames)
 - [Groups](#groups)
 - [Testing your bot](#testing-your-bot)
 - [Close reasons and reconnects](#close-reasons-and-reconnects)
 - [Sessions on disk](#sessions-on-disk)
+- [Sessions in SQLite, Redis or anything else](#sessions-in-sqlite-redis-or-anything-else)
 - [Inbound journal](#inbound-journal)
 - [Sending: SendGuard and NaturalnessChecker](#sending-sendguard-and-naturalnesschecker)
 - [Messages that wait: queue()](#messages-that-wait-queue)
@@ -43,7 +46,7 @@ idle → connecting → open
 stopped           (stop() was called; the session is kept)
 ```
 
-Events: `state`, `qr`, `open`, `close`, `message`, `messages`, `rejected`,
+Events: `state`, `qr`, `passkey`, `passkeyCode`, `open`, `close`, `message`, `messages`, `rejected`,
 `held`, `logged_out`, `banned`, `restricted`, `warn`. The `LineManager` re-emits all of them
 with the line as the first argument.
 
@@ -59,6 +62,35 @@ await line.logout();               // unlink and delete the session
 `startAll()` resumes every saved session under `authRoot`, **one by one** with
 a random gap: dozens of simultaneous handshakes from one IP look like a bot
 farm. Use `optionsFor(id)` to give saved sessions their phone and proxy.
+
+## Linking an account with a passkey
+
+If the account has a passkey, WhatsApp asks for it after the QR or the code,
+and only a browser on `web.whatsapp.com` can use it. `npx @ikonra/wacable`
+walks you through it. In your own program:
+
+```js
+line.on('passkey', async ({ snippet, expiresAt }) => {
+  // 1. Open https://web.whatsapp.com in a browser that can use the passkey
+  // 2. Paste `snippet` in its console (F12) and use the passkey
+  // 3. Copy the text it shows
+  await line.answerPasskey(await askTheOwner(snippet));
+});
+line.on('passkeyCode', async ({ code }) => {
+  if (await theOwnerSeesOnThePhone(code)) await line.confirmPasskey();
+});
+```
+
+`expiresAt` is how long WhatsApp waits; the QR stays still meanwhile. With
+nobody listening to `passkey`, the line emits the warning `PASSKEY_NEEDED`.
+`answerPasskey()` throws `INVALID_PASSKEY` if the text is not an answer, and you
+can try again; if WhatsApp refuses the link, the warning is `PASSKEY_FAILED`.
+
+Whoever has the answer can link a device to the account. Paste in the console
+only what your own program printed, and never send the answer to anybody.
+
+Tested up to the real servers asking for the passkey, and the browser part in
+Chromium with a virtual one. The whole link, with a real account, is not tested.
 
 ## Receiving and answering
 
@@ -250,6 +282,20 @@ so a bot that answers everything does not answer a thumbs up:
 
 `from` and `by` are who did it, `{ id, phone, name }`, with what WhatsApp says.
 
+## Disappearing messages
+
+What the line sends lasts as long as the rest of the chat. If somebody turns on
+disappearing messages, the bot's disappear too, also in groups and after a
+restart. There is nothing to do.
+
+```js
+await line.setDisappearing(chat, '7d');   // or '24h', '90d', 'off'
+await line.send(chat, 'Your ticket', { sendOptions: { ephemeralExpiration: 0 } }); // this one stays
+```
+
+In a private chat the line learns the time from its messages: until the first
+one arrives with it, what you send stays.
+
 ## Scheduled messages
 
 ```js
@@ -315,6 +361,11 @@ To mention everybody: `line.send(group.id, { text: 'Meeting at 6', mentionAll: t
 For the rest (settings, join requests, communities) use the engine's socket:
 `line.socket`.
 
+To encrypt for a group the line needs to know who is in it. It asks WhatsApp
+once, and again when WhatsApp says that something changed (or after 5 minutes),
+not on every message. To keep that somewhere else, pass your own
+`cachedGroupMetadata` in `createNativeTransport({ socketOptions })`.
+
 ## Testing your bot
 
 `@ikonra/wacable/testing` is a fake WhatsApp: no phone, no QR, no network. It
@@ -351,6 +402,7 @@ test('answers with the menu', async () => {
 | `user.vote(poll, …options)`, `user.answerEvent(event, 'going')` | answers a poll or an event of the bot |
 | `(await user.waitForReply()).content.pollVote` | how the bot voted in a poll the user sent (`eventResponse` for an event) |
 | `user.react(msg, '👍')`, `user.edit(msg, text)`, `user.delete(msg)` | what people do with a message |
+| `user.setDisappearing(86400)`, `msg.disappearsAfter` | turns on disappearing messages in the chat; how long one of the bot lasts |
 | `user.joinGroup(id)`, `user.leaveGroup(id)` | a group made with `createGroup()` |
 | `wa.scheduled`, `wa.postScheduled()` | what the bot scheduled, and its time coming |
 | `wa.user(phone, { username: 'ana', usernameKey })` | someone the bot can find by username |
@@ -359,7 +411,8 @@ test('answers with the menu', async () => {
 | `wa.disconnect(statusCode?)` | a network drop, or 401 logged out, 403 banned, 440 replaced, 515 restart |
 | `wa.rejectNext('463')` | the server refuses the bot's next message |
 | `wa.call(user)` | an incoming call |
-| `createFakeWhatsApp({ pairing: true })`, `wa.scan()` | goes through the QR |
+| `createFakeWhatsApp({ pairing: true })`, `wa.scan()` | goes through the QR; `wa.scan(id, { passkey: true })`, an account with a passkey |
+| `checkSessionStore(store)` | whether a [store of yours](#sessions-in-sqlite-redis-or-anything-else) does what it has to |
 
 "Typing…" pauses are skipped. If you pass a `SendGuard`, its limits are real:
 use `new SendGuard({ limits: { reconnectWarmupMs: 0, warmupMs: 0 } })`, and
@@ -404,8 +457,65 @@ is kept as `creds.json.corrupt-<timestamp>`). Binary data is stored as
 `{ type: 'Buffer', data: <base64> }` (`BufferJSON`).
 
 The same folder has what the line itself remembers: `wacable.json`,
-`send-guard.json`, `interactions.json` and `outbox/` (what `queue()` accepted).
-They hold chat ids and, in the last two, message contents.
+`send-guard.json`, `interactions.json`, `disappearing.json` and `outbox/` (what
+`queue()` accepted). They hold chat ids and, in `interactions.json` and
+`outbox/`, message contents.
+
+## Sessions in SQLite, Redis or anything else
+
+By default each line has a folder. With a `store`, everything the lines save
+goes there: the session, the queue, the limits, the polls.
+
+```js
+import { LineManager, sqliteStore } from '@ikonra/wacable';
+
+const manager = new LineManager({ store: sqliteStore('./bots.db') });
+manager.add('main');
+await manager.startAll();
+```
+
+One file for all the lines, and each change is one transaction. It uses the
+SQLite that comes with Node.js 22.13 or later (Node 22 prints an
+`ExperimentalWarning`). With an older one, or to use a database you have open,
+pass it: `sqliteStore(new Database('./bots.db'))` with `better-sqlite3`.
+
+For anything else, a store is five functions over named texts. They can answer
+right away or with a promise:
+
+```js
+const store = {
+  lines: async () => [...],                       // the lines with something saved
+  get: async (line, names) => [...],              // a text for each name, in order; null if there is none
+  set: async (line, entries, { durable }) => {},  // { name: text }, null deletes; all of them or none
+  names: async (line, prefix) => [...],           // the names that start like that
+  delete: async (line) => {}                      // forgets the line
+};
+```
+
+[Redis](../examples/redis-store.mjs) and [Postgres](../examples/postgres-store.mjs)
+are in the examples, in about 20 lines each. Check yours with
+`await checkSessionStore(store)`, from `@ikonra/wacable/testing`: it says what is
+wrong. Then:
+
+- **`set` has to be all or nothing.** One message changes several keys together.
+  With half of them saved, the next message may not decrypt.
+- **A line belongs to one process at a time**, as with folders. A store does not
+  change that: two processes on one session kick each other out.
+- **Every message waits for the store.** Keep it close to the bot.
+- `await manager.sessions()` lists the saved lines, wherever they are.
+  `savedSessions()` is for folders only.
+- With an asynchronous store, `line.queued`, `line.poll()` and the like are empty
+  until the line has started.
+- `InboundJournal`, `ConnectionLog` and the WhatsApp version are not in the store.
+
+To move a session without a new QR, stop whoever is using it and:
+
+```js
+await importSession('./auth/main', store, 'main');        // a folder, ours or Baileys'
+await importSession('./baileys.db', store, 'main');       // the SQLite file of Baileys
+```
+
+Do not use the old copy again.
 
 ## Inbound journal
 
@@ -727,9 +837,8 @@ readNdjson('./data/trace/session.ndjson'); // events back, binary content as Buf
 
 End-to-end encryption for 1:1 sessions runs on wacable's own implementation
 (`src/signal`): X25519 and XEdDSA, X3DH to open sessions, the Double Ratchet
-for messages. Group sender keys (`src/engine/Signal/Group`) are Baileys-derived
-code that uses the same curve and cipher primitives. You do not call any of it
-directly; `Line` does. It matters in four ways:
+for messages, and sender keys for groups. You do not call any of it directly;
+`Line` does. It matters in four ways:
 
 - **No re-pairing.** Sessions are stored in the same JSON format as before,
   so existing auth folders keep working.
@@ -767,7 +876,7 @@ createNativeTransport()       the default implementation
    │
 engine                        Noise · binary nodes · messaging · app state  src/engine
    │
-signal                        X25519/XEdDSA · X3DH · Double Ratchet         src/signal
+signal                        X25519/XEdDSA · X3DH · Double Ratchet · groups src/signal
    │
 WebSocket ──► web.whatsapp.com          TraceBus taps every node in and out
 ```
@@ -784,7 +893,7 @@ WebSocket ──► web.whatsapp.com          TraceBus taps every node in and ou
 What the crypto is checked against:
 
 - **Signal**: conversations in both directions against the reference
-  JavaScript library, a session started by one implementation and continued
+  JavaScript library, groups against Baileys, a session started by one implementation and continued
   by the other, byte-identical session records and wire messages, and XEdDSA
   signatures against a Rust implementation.
 - **Primitives**: HKDF, MD5, app-state keys and LT-hash byte for byte against
@@ -822,6 +931,8 @@ in-memory transport ([`test/helpers.ts`](../test/helpers.ts)) you can copy.
 | `createLogger` | function | dependency-free JSON logger (pino-compatible shape) |
 | `Line` | class | one linked device with lifecycle and guarded `send()` |
 | `useFileAuthState`, `hasSession` | function | crash-safe sessions |
+| `sqliteStore`, `importSession` | function | sessions in SQLite, and moving one into a store |
+| `SessionStore` | type | what a store of your own has |
 | `BufferJSON` | object | `replacer` / `reviver` / `stringify` / `parse` |
 | `InboundJournal` | class | write-ahead journal |
 | `SendGuard`, `SendBlockedError`, `DEFAULT_LIMITS` | class / object | sending rules and their defaults |
@@ -838,4 +949,4 @@ in-memory transport ([`test/helpers.ts`](../test/helpers.ts)) you can copy.
 | `CloseReason` | enum | close classification |
 | `core.*` | modules | lower-level pieces (`close`, `backoff`, `keepalive`, `ackWatch`, `offlineDrain`, `version`, `fingerprint`) |
 
-From `@ikonra/wacable/testing`: `createFakeWhatsApp`, `FakeWhatsApp`, `FakeUser`.
+From `@ikonra/wacable/testing`: `createFakeWhatsApp`, `FakeWhatsApp`, `FakeUser`, `checkSessionStore`.

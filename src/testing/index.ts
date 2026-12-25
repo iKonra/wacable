@@ -542,7 +542,7 @@ export class FakeWhatsApp {
       messageTimestamp: Math.floor(Date.now() / 1000),
       content,
       ...(opts?.quoted ? { quoted: opts.quoted } : {}),
-      ...(opts?.ephemeralExpiration ? { disappearsAfter: opts.ephemeralExpiration } : {}),
+      ...(opts?.ephemeralExpiration && content.disappearingMessagesInChat == null ? { disappearsAfter: opts.ephemeralExpiration } : {}),
       ...(opts?.scheduledTimestamp ? { revealKeyId: this.nextId('KEY') } : {})
     };
     const error = this.rejections.shift();

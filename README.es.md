@@ -90,6 +90,10 @@ lo único falso es la conexión con WhatsApp.
 | **Límites de envío** | Con `SendGuard`: solo respuestas, pausa entre mensajes, topes diarios, sin difusiones. Baja el riesgo de denuncias y bloqueos; no lo elimina. |
 | **Mensajes que tienen que esperar** | `line.queue()` guarda el mensaje y lo envía cuando la línea está conectada y los límites lo permiten, también después de un reinicio. |
 | **Varios números** | Un proceso, un `LineManager`, una carpeta de sesión y un proxy opcional por línea. |
+| **Tu base de datos** | `new LineManager({ store: sqliteStore('bots.db') })`: la sesión, la cola, los límites y las encuestas en un archivo. Redis, Postgres o la tuya, con cinco funciones. |
+| **Grupos** | Pregunta una vez quién está en cada uno, no antes de cada mensaje. |
+| **Mensajes temporales** | Lo que manda el bot dura lo mismo que el resto del chat. |
+| **Cuentas con passkey** | Se pueden vincular: `npx @ikonra/wacable` te guía. Todavía sin probar con una cuenta real. |
 | **Ver qué pasa** | `TraceBus` mide cuánto tardan los mensajes en ser aceptados, entregados y leídos, con salida para Prometheus. |
 | **Conversaciones como código** | `await line.chat(n).ask('¿Tu nombre?')`, `sent.waitForAck('read')`, con tiempos límite. |
 | **Encuestas y eventos** | `line.sendPoll()`, y cada voto llega ya leído, con el recuento, también después de un reinicio. El bot también puede votar. |
@@ -105,7 +109,9 @@ Apuntá `authRoot` a la carpeta que contiene tu carpeta de sesión. **Sin QR
 nuevo**: la identidad, las sesiones 1:1 y las claves de grupo se cargan como
 están. Una sesión escrita por Baileys 7.3.0 forma parte de los tests.
 
-[Cómo migrar, y qué extrañarías](docs/FROM-BAILEYS.md) (en inglés)
+También se puede importar una sesión del archivo SQLite de Baileys.
+
+[Cómo migrar, los dos comparados con números, y qué extrañarías](docs/FROM-BAILEYS.md) (en inglés)
 
 ## ¿Cuál te conviene?
 
@@ -121,7 +127,7 @@ cambiar entre versiones menores. Lo que instala cada una:
 
 | `npm install` | Paquetes | Disco |
 |---|---|---|
-| `@ikonra/wacable` 0.7.0 | 15 | 15 MB |
+| `@ikonra/wacable` 0.8.0 | 15 | 15 MB |
 | `@whiskeysockets/baileys` 7.3.0 | 51 | 35 MB |
 | `whatsapp-web.js` 1.34.8 | 194 | 87 MB, más Chrome |
 
@@ -136,7 +142,7 @@ Así que revisá, acá y en cualquier otro paquete:
 - El código publicado se puede leer: solo al esquema protobuf se le quitan los
   espacios, y no hay scripts de instalación.
 - Se conecta a los servidores de WhatsApp y a los proxies y URLs que le des:
-  nada más. La sesión queda en tu carpeta.
+  nada más. La sesión queda en tu carpeta, o en el almacén que elijas.
 - De dónde sale cada parte está en [NOTICE](NOTICE), y cómo avisar de un
   problema, en [SECURITY.md](SECURITY.md).
 

@@ -50,14 +50,14 @@
 |---|---|
 | `src/line` | `Line`, `LineManager`, middleware, statuses, polls and events, the outbox |
 | `src/core` | close classification, backoff, keepalive, ack watch, offline drain, version, TTL cache |
-| `src/auth` | crash-safe file auth state, `BufferJSON` |
+| `src/auth` | crash-safe file auth state, `SessionStore` and SQLite, `BufferJSON` |
 | `src/send` | `SendGuard`, `NaturalnessChecker` |
 | `src/journal` | `InboundJournal` |
 | `src/telemetry` | `ConnectionLog` |
 | `src/trace` | `TraceBus` |
 | `src/transport` | the `Transport` contract and the native transport |
 | `src/engine` | the protocol engine (JavaScript + declarations, being rewritten in TypeScript) |
-| `src/signal` | Signal protocol: curve (X25519/XEdDSA), X3DH, Double Ratchet, session records |
+| `src/signal` | Signal protocol: curve (X25519/XEdDSA), X3DH, Double Ratchet, session records, group sender keys |
 | `src/crypto` | protocol crypto primitives |
 | `src/util` | errors, cache, mutex/queue, logger |
 
@@ -70,9 +70,12 @@
 | `<authRoot>/<lineId>/wacable.json` | `Line` | `linkedAt`, phone |
 | `<authRoot>/<lineId>/send-guard.json` | `SendGuard` | daily caps, unanswered counters, restriction |
 | `<authRoot>/<lineId>/interactions.json` | `Line` | polls, events, scheduled messages and their secrets |
+| `<authRoot>/<lineId>/disappearing.json` | `Line` | how long messages last in each private chat |
 | `<authRoot>/<lineId>/outbox/<time>-<id>.json` | `Line` | messages waiting in `queue()`, one file each |
 | `<authRoot>/.wa-version.json` | `VersionStore` | WhatsApp Web version |
 | `<journal dir>/journal-<instance>.ndjson` | `InboundJournal` | pending incoming messages, one file per process |
 | `<log dir>/YYYY-MM-DD.ndjson` | `ConnectionLog` | connection events |
+
+With a `SessionStore`, what is under `<lineId>/` goes there, under the same names.
 
 All of it is sensitive. Never commit it.

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.7.x   | yes       |
-| < 0.7   | no        |
+| 0.8.x   | yes       |
+| < 0.8   | no        |
 
 0.5.0 and earlier have known vulnerabilities, listed in the
 [changelog](CHANGELOG.md): upgrade.

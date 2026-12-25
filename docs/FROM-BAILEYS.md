@@ -25,9 +25,20 @@ await manager.startAll(); // no QR
 
 This reads folders written by `useMultiFileAuthState`. A folder written by
 Baileys 7.3.0 is in the test suite: its identity, app-state key, 1:1 session
-and group key load, and the next messages decrypt. Sessions kept in SQLite
-(`useSqliteAuthState`), Redis or a custom store have to be exported to that
-layout first.
+and group key load, and the next messages decrypt.
+
+If you use `useSqliteAuthState`, move its file into a store of wacable:
+
+```js
+import { importSession, LineManager, sqliteStore } from '@ikonra/wacable';
+
+const store = sqliteStore('./bots.db');
+await importSession('./baileys.db', store, 'main'); // once
+const manager = new LineManager({ store });
+```
+
+It reads a folder too. Sessions in Redis or a store of your own have to be
+exported to a folder first.
 
 Once wacable has used the session, do not go back to the old copy: its message
 keys are behind, and some messages would not decrypt.
@@ -55,12 +66,46 @@ keys are behind, and some messages would not decrypt.
 | `{ react }`, `{ edit }`, `{ delete }`, `{ pin }` | `line.react`, `edit`, `delete`, `pin` |
 | `messages.upsert` with a reaction, an edit or a deletion inside | `line.on('reaction' …)`, `'messageEdited'`, `'messageDeleted'`; they are not `message` |
 | `group-participants.update` | `line.on('groupMembers', …)` |
+| `{ ephemeralExpiration }` on each message | nothing: it follows the chat. `line.setDisappearing(chat, '7d')` changes it |
+| `cachedGroupMetadata`, and keeping it up to date | nothing: groups are asked about once |
+| `useSqliteAuthState`, or your own auth state | `new LineManager({ store })`: the queue, the limits and the polls go there too |
 | scheduled messages | `line.schedule(chat, content, date)`, `unschedule`, `scheduled` |
 | usernames | `line.send('@name', …)`, `line.findUser('@name', { key })` |
 | anything else | `line.socket` |
 
 `line.send()` shows "typing…" before each message. Pass `{ typing: false }` to
 skip it.
+
+## Side by side
+
+Against Baileys 7.3.0, in December 2026. `npm run bench` repeats the numbers on
+your computer: it downloads Baileys and gives both the same work.
+
+| Per second, more is better | wacable 0.8.0 | Baileys 7.3.0 |
+|---|--:|--:|
+| A private message and its answer, encrypted and decrypted | 990 | 950 |
+| Encrypting private messages, one after another | 17,256 | 10,146 |
+| **A group message, encrypted and decrypted** | 1,631 | **3,140** |
+| **Opening a session with somebody new** | 1,099 | **1,286** |
+| Writing the packet of a message for 50 devices | 15,480 | 3,295 |
+| Reading it | 43,676 | 15,281 |
+
+<sub>Node 22, a shared 2.1 GHz server. Median of three rounds, each in its own
+process.</sub>
+
+Baileys does group encryption in Rust, and there it wins. None of this is what
+limits a bot: WhatsApp stops you long before a thousand messages a second. What
+does make a difference every day:
+
+| | wacable 0.8.0 | Baileys 7.3.0 |
+|---|---|---|
+| Asking who is in a group | once, and when it changes | before every message, unless you write a cache |
+| Disappearing messages | follows each chat | you pass the time on every message |
+| Accounts with a passkey | can be linked (not tested yet with a real one) | [not yet](https://github.com/WhiskeySockets/Baileys/issues/2672) |
+| In SQLite or your database | the session, the queue, limits and polls | the session |
+| Messages that have to wait | `line.queue()`, survives a restart | yours to write |
+| Testing a bot without a phone | included | yours to write |
+| Packages installed | 15 | 51 |
 
 ## What you would miss
 

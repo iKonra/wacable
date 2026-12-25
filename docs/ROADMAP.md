@@ -27,9 +27,8 @@ Strict TypeScript everywhere, ESM + CommonJS builds with declarations
 **F2 — Own Signal implementation, MIT (0.2.0)**
 - `src/signal`: X25519 and XEdDSA (`node:crypto`, plus `@noble/curves` for
   signing, bundled), X3DH, Double Ratchet, `WhisperMessage` /
-  `PreKeyWhisperMessage` encoded by hand. Group sender keys still use the
-  engine's Baileys-derived code (`src/engine/Signal/Group`) on these primitives;
-  porting them is pending.
+  `PreKeyWhisperMessage` encoded by hand. Group sender keys too, since 0.8.0
+  (`src/signal/group.ts`).
 - **Data compatibility**: same `SessionRecord` JSON and wire bytes; existing
   sessions keep working without re-pairing.
 - Cross-tests (`test/signal`): conversations in both directions against the
@@ -42,8 +41,8 @@ Runtime dependencies left: `ws` and `protobufjs`.
 
 ## F3 — Core rewrite, measured
 
-Each module is rewritten in TypeScript with a benchmark against the absorbed
-version in `bench/`; it lands only if it is equal or faster.
+Each module is rewritten in TypeScript and measured with `npm run bench`; it
+lands only if it is equal or faster.
 
 1. Binary node codec (`WABinary`).
 2. Noise handshake and frame layer.
@@ -81,4 +80,10 @@ Rust → WASM is an option only for hot paths a benchmark proves worth it.
 
 - Version `0.2.0` on npm — done.
 - A persistent outbound queue honouring `retryInMs` (`line.queue()`, 0.7.0) — done.
-- Pluggable storage (`AuthStore` for file / SQLite / Redis).
+- Pluggable storage (`SessionStore`: folders, SQLite, or your own; 0.8.0) — done.
+
+## Next
+
+- Choosing an option of a business menu from the bot. It needs a sample of what
+  a real phone sends.
+- Channels, communities and the profile, with methods on `Line`.

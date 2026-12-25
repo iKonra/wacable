@@ -283,7 +283,8 @@ incompatibles en la API, salvo el valor nuevo de `CloseInfo.source`.
   Baileys 7.0.1 modificado. NOTICE y LICENSE lo atribuían correctamente, pero el
   README lo presentaba como propio en el encabezado. Corregido.
 - **"Group sender keys en TypeScript":** **falso.** Son el JS de Baileys
-  (`src/engine/Signal/Group`) usando las primitivas propias. Corregido.
+  (`src/engine/Signal/Group`) usando las primitivas propias. Corregido. (Desde la
+  0.8.0 sí es código propio: `src/signal/group.ts`.)
 - `@noble/curves` (MIT) se incluye en el bundle y figura en NOTICE: correcto.
 
 ---

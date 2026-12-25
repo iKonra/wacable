@@ -94,6 +94,10 @@ only the connection to WhatsApp is fake.
 | **Sending limits** | With `SendGuard`: replies only, a pause between messages, daily caps, no broadcasts. It lowers the risk of reports and bans; it does not remove it. |
 | **Messages that have to wait** | `line.queue()` saves the message and sends it when the line is connected and the limits allow it, also after a restart. |
 | **Many numbers** | One process, one `LineManager`, a session folder and an optional proxy per line. |
+| **Your database** | `new LineManager({ store: sqliteStore('bots.db') })`: the session, the queue, the limits and the polls in one file. Redis, Postgres or your own, in five functions. |
+| **Groups** | Who is in each one is asked once, not before every message. |
+| **Disappearing messages** | What the bot sends lasts as long as the rest of the chat. |
+| **Accounts with a passkey** | They can be linked: `npx @ikonra/wacable` walks you through it. Not tested yet with a real account. |
 | **Seeing what happens** | `TraceBus` measures how long messages take to be accepted, delivered and read, with a Prometheus exporter. |
 | **Conversations as code** | `await line.chat(n).ask('Your name?')`, `sent.waitForAck('read')`, with timeouts. |
 | **Polls and events** | `line.sendPoll()`, and each vote arrives read, with the count, also after a restart. The bot can vote too. |
@@ -109,7 +113,9 @@ Point `authRoot` at the folder that contains your session folder. **No new
 QR**: the identity, the 1:1 sessions and the group keys load as they are. A
 session written by Baileys 7.3.0 is part of the test suite.
 
-[How to move, and what you would miss](https://github.com/iKonra/wacable/blob/main/docs/FROM-BAILEYS.md)
+Sessions in the SQLite file of Baileys can be imported.
+
+[How to move, both side by side with numbers, and what you would miss](https://github.com/iKonra/wacable/blob/main/docs/FROM-BAILEYS.md)
 
 ## Which one should you use?
 
@@ -125,7 +131,7 @@ minor versions. What you install with each one:
 
 | `npm install` | Packages | Disk |
 |---|---|---|
-| `@ikonra/wacable` 0.7.0 | 15 | 15 MB |
+| `@ikonra/wacable` 0.8.0 | 15 | 15 MB |
 | `@whiskeysockets/baileys` 7.3.0 | 51 | 35 MB |
 | `whatsapp-web.js` 1.34.8 | 194 | 87 MB, plus Chrome |
 
@@ -140,7 +146,7 @@ So check, here and anywhere else:
 - The published code is readable: only the protobuf schema has its whitespace
   removed, and there is no install script.
 - It connects to WhatsApp's servers, and to the proxies and URLs you give it:
-  nothing else. The session stays in your folder.
+  nothing else. The session stays in your folder, or in the store you choose.
 - Where each part comes from is written down in
   [NOTICE](https://github.com/iKonra/wacable/blob/main/NOTICE), and how to
   report a problem in [SECURITY.md](https://github.com/iKonra/wacable/blob/main/SECURITY.md).
@@ -161,8 +167,8 @@ and the packed package used from a clean project).
 
 [MIT](https://github.com/iKonra/wacable/blob/main/LICENSE). The protocol engine
 is derived from [Baileys](https://github.com/WhiskeySockets/Baileys) 7.3.0 (MIT)
-and is being rewritten module by module; the Signal 1:1 sessions are wacable's
-own. Calls are ported from [meowcaller](https://github.com/purpshell/meowcaller)
+and is being rewritten module by module; the Signal encryption, private and in
+groups, is wacable's own. Calls are ported from [meowcaller](https://github.com/purpshell/meowcaller)
 (MIT). Ideas for the keepalive and close handling come from
 [whatsmeow](https://github.com/tulir/whatsmeow). Details in
 [NOTICE](https://github.com/iKonra/wacable/blob/main/NOTICE).

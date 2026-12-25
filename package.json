@@ -1,6 +1,6 @@
 {
   "name": "@ikonra/wacable",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "WhatsApp Web client for Node.js, built for bots in production: try it with npx, test your bot without a phone, keep sessions through crashes and restarts. TypeScript, no browser, 2 runtime dependencies.",
   "license": "MIT",
   "author": "conrado denapoli",
