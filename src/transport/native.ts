@@ -25,6 +25,7 @@ import { openScheduledMessage } from '../engine/Utils/scheduled-messages.js';
 import { getPlatformType } from '../engine/Utils/validate-connection.js';
 import { contentOf } from '../line/automation';
 import { STATUS_JID } from '../line/statuses';
+import { GroupCache } from './group-cache';
 import { PasskeyLink } from './passkey';
 import { openSealed } from './sealed';
 import type { BlocklistUpdate, CallEvent, Connection, ConnStatus, CreatedGroup, GroupInfo, GroupMember, GroupMembersUpdate, MessageKey, OpenedAnswer, Receipt, RestrictionUpdate, Transport, WaMessage, WaVersion } from './transport';
@@ -113,7 +114,8 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
       const log: any = logger && typeof logger.child === 'function' ? logger : noopLogger;
       let status: ConnStatus = 'connecting';
 
-      const sock = makeWASocket({
+      const groups = new GroupCache((id) => sock.groupMetadata(id));
+      const sock: ReturnType<typeof makeWASocket> = makeWASocket({
         auth: { creds: auth.creds as any, keys: makeCacheableSignalKeyStore(auth.keys as any, log) },
         logger: log,
         browser: identity.browser as [string, string, string],
@@ -124,6 +126,7 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         ...(trace ? { trace } : {}),
         getMessage: getMessage as any,
         msgRetryCounterCache: retryCache as any,
+        cachedGroupMetadata: (id: string) => groups.get(id),
         markOnlineOnConnect: false,
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
@@ -203,8 +206,10 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
       const ws = sock.ws as unknown as EventEmitter;
       ws.on('CB:ack,class:message', (node: BinaryNodeLike) => {
         const a = (node && node.attrs) || {};
+        if (a.error && a.from) groups.forget(a.from);
         conn.emit('ack', { id: a.id, error: a.error });
       });
+      ws.on('CB:notification,type:w:gp2', (node: BinaryNodeLike) => { if (node?.attrs?.from) groups.forget(node.attrs.from); });
       // an account with a passkey asks for it halfway through the link
       const passkey = new PasskeyLink({
         creds: auth.creds as any,
@@ -236,7 +241,13 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
           tag: 'iq', attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' }, content: [{ tag: 'ping', attrs: {} }]
         }, timeoutMs).then(() => {}),
         requestOfflineBatch: () => sock.sendNode({ tag: 'ib', attrs: {}, content: [{ tag: 'offline_batch', attrs: { count: '100' } }] }),
-        send: (jid: string, content: any, opts?: any) => sock.sendMessage(jid, content, opts),
+        send: async (jid: string, content: any, opts: any = {}) => {
+          // what goes to a group disappears with the rest of it
+          const timer = jid.endsWith('@g.us') && !opts.groupStatus && opts.ephemeralExpiration === undefined ? (await groups.get(jid)).ephemeralDuration : 0;
+          const sent = await sock.sendMessage(jid, content, timer ? { ...opts, ephemeralExpiration: timer } : opts);
+          if ('disappearingMessagesInChat' in content) groups.forget(jid);
+          return sent;
+        },
         presence: (jid: string, type: any) => sock.sendPresenceUpdate(type, jid),
         read: (keys: any[]) => sock.readMessages(keys),
         downloadMedia: async (msg: any) => {
@@ -266,8 +277,11 @@ export function createNativeTransport({ socketOptions = {} }: NativeTransportOpt
         },
         groups: async () => Object.values(await sock.groupFetchAllParticipating()).map(toGroup),
         groupInfo: async (id: string) => toGroup(await sock.groupMetadata(id)),
-        updateGroupMembers: async (id: string, jids: string[], action: GroupMembersUpdate['action']) =>
-          (await sock.groupParticipantsUpdate(id, jids, action)).map((r) => ({ id: String(r.jid), code: String(r.status) })),
+        updateGroupMembers: async (id: string, jids: string[], action: GroupMembersUpdate['action']) => {
+          const results = await sock.groupParticipantsUpdate(id, jids, action);
+          groups.forget(id);
+          return results.map((r) => ({ id: String(r.jid), code: String(r.status) }));
+        },
         renameGroup: (id: string, subject: string) => sock.groupUpdateSubject(id, subject),
         leaveGroup: (id: string) => sock.groupLeave(id),
         joinGroup: (code: string) => sock.groupAcceptInvite(code),

@@ -30,8 +30,9 @@ const missing = (name: string): Error => Object.assign(new Error(`There is no ${
 
 export function folderStorage(dir: string, logger: Pick<Logger, 'warn' | 'error'>): LineStorage {
   const fileOf = (name: string) => path.join(dir, name);
+  let auth: FileAuthState | null = null;
   return {
-    auth: (options) => useFileAuthState(dir, options),
+    auth: async (options) => (auth = await useFileAuthState(dir, options)),
     load: (names) => names.map((name) => {
       try {
         return fs.readFileSync(fileOf(name), 'utf8');
@@ -57,7 +58,7 @@ export function folderStorage(dir: string, logger: Pick<Logger, 'warn' | 'error'
       for (const name of names) if (name.endsWith('.tmp')) fs.rmSync(path.join(dir, folder, name), { force: true });
       return names.filter((name) => !name.endsWith('.tmp')).map((name) => `${folder}/${name}`);
     },
-    settle: async () => {},
+    settle: async () => { await auth?.settle?.(); },
   };
 }
 

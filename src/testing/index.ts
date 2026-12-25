@@ -51,6 +51,8 @@ export interface ReceivedMessage extends WaMessage {
   content: Record<string, any>;
   /** the message it quotes, when sent with `line.reply()` */
   quoted?: WaMessage;
+  /** seconds after which it disappears, in a chat with that turned on */
+  disappearsAfter?: number;
   /** the bot deleted it for everybody */
   deleted?: boolean;
 }
@@ -73,6 +75,7 @@ function toMessage(content: Record<string, any>): Record<string, any> {
     if (content[kind]) return { [`${kind}Message`]: { ...(content.caption != null ? { caption: content.caption } : {}), ...(content.fileName ? { fileName: content.fileName } : {}), ...(content.mimetype ? { mimetype: content.mimetype } : {}) } };
   }
   if (content.text != null) return { conversation: String(content.text) };
+  if (content.disappearingMessagesInChat != null) return { protocolMessage: { type: 3, ephemeralExpiration: content.disappearingMessagesInChat } };
   if (content.react) return { reactionMessage: content.react };
   const secret = { messageContextInfo: { messageSecret: randomBytes(32) } };
   if (content.poll) {
@@ -130,6 +133,9 @@ export class FakeUser {
 
   /** Deletes for everybody a message this user sent. */
   async delete(msg: WaMessage): Promise<void> { await this.about(msg, { protocolMessage: { type: 0, key: msg.key } }); }
+
+  /** Makes the messages of the private chat with the bot disappear after these seconds; 0 turns it off. */
+  async setDisappearing(seconds: number): Promise<void> { await this.send({ disappearingMessagesInChat: seconds }); }
 
   /** Joins a group of the bot with its link. */
   async joinGroup(id: string): Promise<void> { await this.wa.changeMembers(id, [this.jid], 'add', this.jid); }
@@ -336,8 +342,12 @@ export class FakeWhatsApp {
   close(): void {
     for (const conn of this.conns.values()) conn.removeAllListeners();
     this.conns.clear();
-    if (this.dir) fs.rmSync(this.dir, { recursive: true, force: true });
+    const { dir } = this;
     this.dir = null;
+    // a bot that was not stopped may put a file there while it is being deleted
+    for (let tries = 50; dir; tries--) {
+      try { return fs.rmSync(dir, { recursive: true, force: true }); } catch (err) { if (tries === 1) throw err; }
+    }
   }
 
   // ---- used by FakeUser ----
@@ -532,6 +542,7 @@ export class FakeWhatsApp {
       messageTimestamp: Math.floor(Date.now() / 1000),
       content,
       ...(opts?.quoted ? { quoted: opts.quoted } : {}),
+      ...(opts?.ephemeralExpiration ? { disappearsAfter: opts.ephemeralExpiration } : {}),
       ...(opts?.scheduledTimestamp ? { revealKeyId: this.nextId('KEY') } : {})
     };
     const error = this.rejections.shift();

@@ -737,6 +737,11 @@ export const generateWAMessageContent = async (message, options) => {
     }
     return WAProto.Message.create(m);
 };
+/** Content that has no `contextInfo`: it goes with a message, and disappears with it. */
+const WITHOUT_TIMER = new Set([
+    'protocolMessage', 'ephemeralMessage', 'reactionMessage', 'encReactionMessage', 'pollUpdateMessage',
+    'encEventResponseMessage', 'pinInChatMessage', 'keepInChatMessage', 'secretEncryptedMessage'
+]);
 export const generateWAMessageFromContent = (jid, message, options) => {
     // set timestamp to now
     // if not specified
@@ -800,10 +805,8 @@ export const generateWAMessageFromContent = (jid, message, options) => {
     if (
     // if we want to send a disappearing message
     !!options?.ephemeralExpiration &&
-        // and it's not a protocol message -- delete, toggle disappear message
-        key !== 'protocolMessage' &&
-        // already not converted to disappearing message
-        key !== 'ephemeralMessage' &&
+        // and it's something people read: not a delete, a reaction, a vote...
+        !WITHOUT_TIMER.has(key) &&
         // newsletters don't support ephemeral messages
         !isJidNewsletter(jid)) {
         /* @ts-ignore */

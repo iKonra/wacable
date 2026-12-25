@@ -49,6 +49,7 @@ import { assertTransport, timestampMs, toJid, type BlocklistUpdate, type CallEve
 import { AckError, AckTracker, Chat, SentMessage, TimeoutError, contentOf, matches, textOf, waitFor, type MessageMatcher, type WaitOptions } from './automation';
 import { STATUS_JID, STATUS_TTL_MS, StatusStore, toStatus, toStatusDeleted, type StatusDeleted, type StatusUpdate } from './statuses';
 import { Interactions, INTERACTIONS_FILE, optionHash, type EventAnswer, type EventState, type Original, type Person, type PollState, type ScheduledMessage } from './interactions';
+import { Disappearing, DISAPPEARING, DISAPPEARING_FILE, type DisappearingTime } from './disappearing';
 import { newMessageId, Outbox, OUTBOX_DIR, type QueuedMessage } from './outbox';
 import { JsonFile } from '../util/json-file';
 import { noopLogger, type Logger } from '../util/logger';
@@ -354,6 +355,8 @@ export class Line extends EventEmitter<LineEvents> {
   /** polls, events and scheduled messages, saved next to the session */
   private _interactions: Interactions;
   private _interactionsFile: JsonFile;
+  private _disappearing = new Disappearing(() => this._disappearingFile.touch());
+  private _disappearingFile: JsonFile;
   private _metaFile: JsonFile;
   private _storage: LineStorage;
   private _restored: boolean | Promise<void> = false;
@@ -395,6 +398,7 @@ export class Line extends EventEmitter<LineEvents> {
     this._metaFile = new JsonFile({ storage: this._storage, name: META_FILE, delayMs: 0, snapshot: () => this._meta, logger });
     this._interactions = new Interactions(() => this._interactionsFile.touch());
     this._interactionsFile = new JsonFile({ storage: this._storage, name: INTERACTIONS_FILE, delayMs: 1000, snapshot: () => this._interactions.snapshot(), logger: this.logger });
+    this._disappearingFile = new JsonFile({ storage: this._storage, name: DISAPPEARING_FILE, delayMs: 1000, snapshot: () => this._disappearing.snapshot(), logger: this.logger });
     this._outbox = new Outbox({
       storage: this._storage, codec: this.transport.protoCodec, logger,
       session: () => (this.state === 'open' ? this.connectedAt : 0),
@@ -419,10 +423,11 @@ export class Line extends EventEmitter<LineEvents> {
   private _restore(): Promise<void> | void {
     if (this._restored) return this._restored === true ? undefined : this._restored;
     const { _storage: storage } = this;
-    const done: MaybePromise<void> = andThen(storage.load([META_FILE, INTERACTIONS_FILE, GUARD_FILE]), ([meta, interactions, guard]) =>
+    const done: MaybePromise<void> = andThen(storage.load([META_FILE, INTERACTIONS_FILE, DISAPPEARING_FILE, GUARD_FILE]), ([meta, interactions, disappearing, guard]) =>
       andThen(storage.list(OUTBOX_DIR), (names) => andThen(storage.load(names), (texts) => {
         this._metaFile.restore(meta, (data) => { this._meta = { ...data, ...this._meta }; });
         this._interactionsFile.restore(interactions, (data) => this._interactions.restore(data));
+        this._disappearingFile.restore(disappearing, (data) => this._disappearing.restore(data));
         this._guardStore?.restore(guard);
         this._outbox.restore(names, texts);
         this._restored = true;
@@ -741,6 +746,7 @@ export class Line extends EventEmitter<LineEvents> {
       const deleted = c?.protocolMessage?.type === PROTOCOL.revoke ? this.messageStore.get({ ...msg.key, id: c.protocolMessage.key?.id }) : undefined;
       this.messageStore.put(msg);
       this._interactions.remember(msg);
+      this._disappearing.note(msg);
       const chat = msg.key.remoteJid || '';
       if (msg.key.fromMe) {
         if ((c?.pollUpdateMessage || c?.encEventResponseMessage) && !this._ownIds.has(msg.key.id || '')) void this._onAnswer(msg);
@@ -1008,7 +1014,8 @@ export class Line extends EventEmitter<LineEvents> {
         if (!this.transport.simulated) await sleep(ms);
         await conn.presence(jid, 'paused').catch(() => {});
       }
-      const msg = await conn.send(jid, content, sendOptions);
+      const timer = this._disappearing.of(jid);
+      const msg = await conn.send(jid, content, timer ? { ephemeralExpiration: timer, ...sendOptions } : sendOptions);
       this._noteSent(msg);
       if (this.sendGuard) this.sendGuard.recordSend({ lineId: this.id, chat: jid, text, kind });
       this._guardStore?.touch();
@@ -1025,7 +1032,7 @@ export class Line extends EventEmitter<LineEvents> {
       if (this._ownIds.size > 2000) this._ownIds.delete(this._ownIds.values().next().value as string);
       if (this._ack) this._ack.sent(id);
     }
-    if (msg) { this.messageStore.put(msg); this._interactions.remember(msg); }
+    if (msg) { this.messageStore.put(msg); this._interactions.remember(msg); this._disappearing.note(msg); }
   }
 
   /** Runs something SendGuard caps by day, in the line's queue. It counts only if it worked. */
@@ -1127,6 +1134,16 @@ export class Line extends EventEmitter<LineEvents> {
 
   /** Reacts to a message; an empty emoji takes the reaction back. */
   async react(msg: Pick<WaMessage, 'key'>, emoji: string): Promise<void> { await this._about(msg, 'react', (key) => ({ react: { text: emoji, key } })); }
+
+  /**
+   * Makes the messages of a chat (or a group, if this account may) disappear
+   * after a while. What the line sends follows the chat's time by itself,
+   * whoever set it.
+   */
+  async setDisappearing(chat: string, time: DisappearingTime, opts: SendOptions = {}): Promise<void> {
+    if (!Object.hasOwn(DISAPPEARING, time)) throw new TypeError(`setDisappearing: time must be ${Object.keys(DISAPPEARING).join(', ')}`);
+    await this.send(chat, { disappearingMessagesInChat: DISAPPEARING[time] }, { typing: false, ...opts });
+  }
 
   /** Changes the text of a message this account sent. WhatsApp allows it for 15 minutes. */
   async edit(msg: Pick<WaMessage, 'key'>, text: string): Promise<void> {
@@ -1575,13 +1592,13 @@ export class Line extends EventEmitter<LineEvents> {
     this._conn = null;
     if (conn) conn.end();
     this._outbox.pause();
-    await Promise.all([this._guardStore?.flush(), this._interactionsFile.flush(), this._metaFile.flush()]);
+    await Promise.all([this._guardStore?.flush(), this._interactionsFile.flush(), this._disappearingFile.flush(), this._metaFile.flush()]);
     await this._storage.settle();
   }
 
   /** Forgets what was about to be saved, before the session is deleted. */
   private async _discardState(): Promise<void> {
-    await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard(), this._metaFile.discard()]);
+    await Promise.all([this._guardStore?.discard(), this._interactionsFile.discard(), this._disappearingFile.discard(), this._metaFile.discard()]);
   }
 
   /** Unlinks the device and deletes the session. */

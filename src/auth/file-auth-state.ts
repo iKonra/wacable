@@ -124,6 +124,8 @@ export interface FileAuthState {
   credsSource: CredsSource;
   /** Deletes the whole session folder (after a confirmed logout). */
   clear: () => Promise<void>;
+  /** waits for the writes in progress */
+  settle?(): Promise<void>;
 }
 
 export async function useFileAuthState(folder: string, { createCreds, reviveKey = (_t, v) => v, logger = noopLogger }: FileAuthStateOptions): Promise<FileAuthState> {
@@ -181,12 +183,14 @@ export async function useFileAuthState(folder: string, { createCreds, reviveKey 
   // put a file in it halfway and leave it there.
   let deleted = false;
   const writes = new Set<Promise<void>>();
+  const track = async (done: Promise<void>): Promise<void> => {
+    writes.add(done);
+    try { await done; } finally { writes.delete(done); }
+  };
   const write = async (file: string, value: unknown, opts?: { durable: boolean }): Promise<void> => {
     if (deleted) throw Object.assign(new Error('ENOENT: the session was deleted'), { code: 'ENOENT' });
     const text = BufferJSON.stringify(value);
-    const done = withLock(file, () => writeAtomic(file, text, opts));
-    writes.add(done);
-    try { await done; } finally { writes.delete(done); }
+    await track(withLock(file, () => writeAtomic(file, text, opts)));
   };
   const writeKey = (name: string, value: unknown) => write(fileOf(name), value);
   const removeKey = (name: string) => {
@@ -229,19 +233,20 @@ export async function useFileAuthState(folder: string, { createCreds, reviveKey 
 
   // creds.json to disk (fsync), then the backup. If the folder was deleted
   // (confirmed logout) this fails with ENOENT and does NOT recreate it.
-  const saveCreds = async () => {
-    const { creds } = state;
-    await write(credsPath, creds, { durable: true });
-    await write(backupPath, creds);
-  };
+  // both writes count as one, or the folder could be deleted between them
+  const saveCreds = () => track((async () => {
+    await write(credsPath, state.creds, { durable: true });
+    await write(backupPath, state.creds);
+  })());
 
+  const settle = async () => { while (writes.size) await Promise.allSettled([...writes]); };
   const clear = async () => {
     deleted = true;
-    await Promise.allSettled([...writes]);
+    await settle();
     await fsp.rm(folder, { recursive: true, force: true });
   };
 
-  return { state, saveCreds, credsSource, clear };
+  return { settle, state, saveCreds, credsSource, clear };
 }
 
 /** Does `folder` contain a usable session? (sync, cheap; for boot-time listing) */

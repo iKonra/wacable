@@ -107,3 +107,13 @@ test('deleting a session waits for the writes in progress, and nothing comes bac
     expect(fs.existsSync(folder)).toBe(false);
   }
 });
+
+test('stop() waits for the session to be written', async () => {
+  const folder = path.join(tmpDir(), 's');
+  const auth = await useFileAuthState(folder, { createCreds });
+  void auth.saveCreds();
+  void auth.state.keys.set({ session: { a: { a: 1 } } });
+  await auth.settle!();
+  expect(fs.readdirSync(folder).filter((n) => !n.endsWith('.bak')).sort()).toEqual(expect.arrayContaining(['creds.json', 'session-a.json']));
+  expect(fs.readdirSync(folder).some((n) => n.endsWith('.tmp'))).toBe(false);
+});
