@@ -48,7 +48,7 @@ export async function phoneCheck({ LineManager, renderQr, textOf }, { options, a
   const first = await waitFor('message', (m) => !!textOf(m) && !m.key.remoteJid.endsWith('@g.us'), 'Desde tu teléfono, mandale "hola" al bot en privado');
   const chat = first.key.remoteJid;
   const person = [chat, first.key.remoteJidAlt].find((j) => j?.endsWith('@s.whatsapp.net')) ?? chat;
-  let sent, group, poll, scheduled;
+  let sent, group, poll, scheduled, queued;
 
   await step('Responder y reaccionar', async () => {
     await line.react(first, '👍');
@@ -62,6 +62,18 @@ export async function phoneCheck({ LineManager, renderQr, textOf }, { options, a
     await line.unpin(sent);
     await line.delete(sent);
     return seen('¿Se borró?');
+  });
+  await step('Fotos, de ida y de vuelta', async () => {
+    const msg = await waitFor('message', (m) => !!m.message?.imageMessage, 'Mandale una foto al bot');
+    const image = await line.downloadMedia(msg);
+    await line.send(chat, { image, caption: `La misma foto, ${image.length} bytes` });
+    return seen('¿Te devolvió la foto y se ve bien?');
+  });
+  await step('Votar una encuesta tuya', async () => {
+    const msg = await waitFor('message', (m) => !!line.poll(m), 'Mandale una encuesta al bot');
+    const [option] = line.poll(msg).options;
+    await line.vote(msg, option.name);
+    return seen(`¿Aparece el voto del bot en "${option.name}"?`);
   });
   await step('Recibir una reacción', () => waitFor('reaction', (r) => !!r.emoji, 'Reaccioná a este mensaje', () => line.send(chat, 'Reaccioná a esto')));
   await step('Recibir una edición', () => waitFor('messageEdited', (e) => !!e.text, 'Mandá un mensaje cualquiera y editalo'));
@@ -110,8 +122,17 @@ export async function phoneCheck({ LineManager, renderQr, textOf }, { options, a
     await manager.stopAll();
     say(`   Bot apagado. Tiene que llegarte a las ${new Date(scheduled.at).toLocaleTimeString()}. Esperá a esa hora antes de contestar.`);
     const ok = await seen('¿Llegó ese, y NO el que dice "ERROR"?');
+    queued = await line.queue(chat, 'De la cola: lo guardé con el bot apagado');
     await connect();
     return ok;
+  });
+  await step('La cola sobrevive al reinicio, y un id repetido se ve una sola vez', async () => {
+    if (!queued) return 'skip';
+    for (let i = 0; i < 60 && line.queued.length; i++) await new Promise((r) => setTimeout(r, 1000));
+    if (line.queued.length) throw new Error('el mensaje sigue en la cola');
+    // what happens if the process dies right after sending
+    await line.send(chat, 'De la cola: lo guardé con el bot apagado', { sendOptions: { messageId: queued.id } });
+    return seen('¿Te llegó "De la cola…" UNA sola vez?');
   });
   await step('El recuento sobrevive al reinicio', async () => {
     if (!poll) return 'skip';
